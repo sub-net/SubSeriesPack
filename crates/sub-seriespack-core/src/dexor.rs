@@ -1627,3 +1627,144 @@ pub(crate) fn read_suffix_fast(
     }
     Ok(if neg { -(mag as i64) } else { mag as i64 })
 }
+
+// ---------------------------------------------------------------------------
+// Adaptive Gorilla Binary-XOR F64 Codec (`CODEC_BINARY_XOR = 1`)
+// ---------------------------------------------------------------------------
+
+/// Encodes `slice` (samples `1..n` after `first_bits`) using Gorilla `u64` Binary-XOR:
+/// - `xor == 0`: `0` (1 bit)
+/// - `xor != 0` fitting cached `(prev_lead, prev_trail)` when `reuse_len <= meaningful_len + 12`:
+///   `10` + `(xor >> prev_trail)` in `64 - prev_lead - prev_trail` bits
+/// - Otherwise: `11` + `6b lead` (`0..=63`) + `6b (meaningful_len - 1)` (`0..=63`)
+///   + `(xor >> trail)` in `meaningful_len` bits.
+///
+/// Guarantees 100% `to_bits()` bit-exact lossless reconstruction for every IEEE-754 `f64`
+/// bit pattern (`-0.0`, subnormals, infinities, canonical and payload NaNs, random `u64`).
+#[inline]
+pub fn encode_binary_xor_f64_block<W: BitWriter>(
+    first_bits: u64,
+    slice: &[f64],
+    out: &mut W,
+) -> Result<(), SeriesError> {
+    let mut prev_bits = first_bits;
+    let mut prev_lead = 255u8;
+    let mut prev_trail = 0u8;
+
+    for &val in slice {
+        let bits = val.to_bits();
+        let xor = bits ^ prev_bits;
+        if xor == 0 {
+            out.write_bits(0, 1)?;
+            continue;
+        }
+        let lead = xor.leading_zeros() as u8;
+        let trail = xor.trailing_zeros() as u8;
+        let meaningful_len = 64 - lead - trail;
+
+        if prev_lead != 255 && lead >= prev_lead && trail >= prev_trail {
+            let reuse_len = 64 - prev_lead - prev_trail;
+            if reuse_len <= meaningful_len.saturating_add(12) {
+                let payload = xor >> prev_trail;
+                if reuse_len <= 62 {
+                    out.write_bits((0b10u64 << reuse_len) | payload, 2 + reuse_len)?;
+                } else {
+                    out.write_bits(0b10, 2)?;
+                    out.write_bits(payload, reuse_len)?;
+                }
+                prev_bits = bits;
+                continue;
+            }
+        }
+
+        let hdr = (0b11u64 << 12) | ((lead as u64) << 6) | ((meaningful_len - 1) as u64);
+        let payload = xor >> trail;
+        if meaningful_len <= 50 {
+            out.write_bits((hdr << meaningful_len) | payload, 14 + meaningful_len)?;
+        } else {
+            out.write_bits(hdr, 14)?;
+            out.write_bits(payload, meaningful_len)?;
+        }
+        prev_lead = lead;
+        prev_trail = trail;
+        prev_bits = bits;
+    }
+    Ok(())
+}
+
+/// Decodes a Gorilla `u64` Binary-XOR block (`CODEC_BINARY_XOR = 1`) directly into `dst[..n]`
+/// (writing `f64::from_bits(first_bits)` at `dst[0]` and decoding `dst[1..n]` from `inp`).
+#[cfg(feature = "alloc")]
+#[inline]
+pub fn decode_binary_xor_f64_into_slice(
+    first_bits: u64,
+    inp: &mut SliceBitReader<'_>,
+    dst: &mut [f64],
+) -> Result<(), SeriesError> {
+    let n = dst.len();
+    if n == 0 {
+        return Ok(());
+    }
+    let mut prev_bits = first_bits;
+    dst[0] = f64::from_bits(first_bits);
+    if n == 1 {
+        return Ok(());
+    }
+
+    let mut prev_lead = 255u8;
+    let mut prev_trail = 0u8;
+    let mut prev_len = 0u8;
+
+    let mut idx = 1usize;
+    while idx < n {
+        let peek = inp.peek_u64(14);
+        // Fast burst path for consecutive `0` bits (exact bit repeats).
+        if (peek as i64) >= 0 {
+            let avail = (inp.acc_bits() as usize).min(inp.bits_remaining() as usize);
+            let zeros = (peek.leading_zeros() as usize).min(n - idx).min(avail);
+            if zeros == 0 {
+                return Err(SeriesError::UnexpectedEof);
+            }
+            if zeros == 64 {
+                inp.consume(64)?;
+            } else {
+                inp.consume_buffered(zeros as u8);
+            }
+            dst[idx..idx + zeros].fill(f64::from_bits(prev_bits));
+            idx += zeros;
+            continue;
+        }
+
+        if (peek & 0x4000_0000_0000_0000) == 0 {
+            // Case 10: reuse previous (lead, trail) window.
+            if prev_lead == 255 {
+                return Err(SeriesError::CorruptedStream(
+                    "Binary-XOR reuse without prior window",
+                ));
+            }
+            inp.consume(2)?;
+            let meaningful = inp.read_bits(prev_len)?;
+            prev_bits ^= meaningful << prev_trail;
+        } else {
+            // Case 11: 6-bit lead + 6-bit (meaningful_len - 1) + meaningful bits.
+            inp.consume(14)?;
+            let lead = ((peek >> 56) & 0x3F) as u8;
+            let meaningful_len = (((peek >> 50) & 0x3F) as u8) + 1;
+            if (lead as u16) + (meaningful_len as u16) > 64 {
+                return Err(SeriesError::CorruptedStream(
+                    "Binary-XOR window exceeds 64 bits",
+                ));
+            }
+            let trail = 64 - lead - meaningful_len;
+            let meaningful = inp.read_bits(meaningful_len)?;
+            prev_lead = lead;
+            prev_trail = trail;
+            prev_len = meaningful_len;
+            prev_bits ^= meaningful << trail;
+        }
+        dst[idx] = f64::from_bits(prev_bits);
+        idx += 1;
+    }
+
+    inp.check_eof()
+}

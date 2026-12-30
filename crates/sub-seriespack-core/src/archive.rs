@@ -8,12 +8,16 @@ use alloc::vec::Vec;
 
 use crate::bits::{BitReader, BitWriter, SliceBitReader, VecBitWriter};
 use crate::crc32::crc32c;
-use crate::dexor::{DeXorValueStateF32, DeXorValueStateF64};
+use crate::dexor::{
+    decode_binary_xor_f64_into_slice, encode_binary_xor_f64_block, DeXorValueStateF32,
+    DeXorValueStateF64,
+};
 use crate::error::SeriesError;
 use crate::timestamp::{decode_dod_slice_fast, TimestampEncoder};
 use crate::wire::{
-    BlockIndexEntry, BlockMeta, SspHeader, ValueType, FLAG_HAS_FOOTER_INDEX, FLAG_MULTI_CHANNEL,
-    MAX_BLOCK_SAMPLES, MAX_CHANNELS, MIN_BLOCK_SAMPLES, SSP1_HEADER_LEN, SSP1_VERSION,
+    BlockIndexEntry, BlockMeta, SspHeader, ValueType, CODEC_BINARY_XOR, CODEC_DEXOR,
+    FLAG_ADAPTIVE_XOR, FLAG_HAS_FOOTER_INDEX, FLAG_MULTI_CHANNEL, MAX_BLOCK_SAMPLES, MAX_CHANNELS,
+    MIN_BLOCK_SAMPLES, SSP1_HEADER_LEN, SSP1_VERSION,
 };
 
 /// Minimum valid block payload header size in bytes:
@@ -90,6 +94,8 @@ pub struct BlockChannelSlice {
     pub sample_count: u32,
     /// Scalar representation (`ValueType::F64` or `ValueType::F32`).
     pub value_type: ValueType,
+    /// Per-channel codec identifier (`0 = DeXOR`, `1 = Gorilla Binary-XOR`).
+    pub codec_id: u8,
 }
 
 /// Zero-copy descriptor of one independent block's Delta-of-Delta timestamp bitstream inside an
@@ -125,6 +131,7 @@ pub struct BlockWriter {
     buf_f64: Vec<Vec<f64>>,
     buf_f32: Vec<Vec<f32>>,
     bit_scratch: VecBitWriter,
+    xor_scratch: VecBitWriter,
 }
 
 impl BlockWriter {
@@ -190,6 +197,7 @@ impl BlockWriter {
             buf_f64,
             buf_f32,
             bit_scratch: VecBitWriter::with_capacity(bs * 4),
+            xor_scratch: VecBitWriter::new(),
         })
     }
 
@@ -344,7 +352,7 @@ impl BlockWriter {
             .map_err(|_| SeriesError::Overflow)?;
         let block_count = u32::try_from(self.blocks.len()).map_err(|_| SeriesError::Overflow)?;
 
-        let mut flags = FLAG_HAS_FOOTER_INDEX;
+        let mut flags = FLAG_HAS_FOOTER_INDEX | FLAG_ADAPTIVE_XOR;
         if self.channel_count > 1 {
             flags |= FLAG_MULTI_CHANNEL;
         }
@@ -413,6 +421,7 @@ impl BlockWriter {
             end,
             &mut self.payload,
             &mut self.bit_scratch,
+            &mut self.xor_scratch,
         )?;
         self.blocks.push(entry);
         self.total_samples = self
@@ -439,6 +448,7 @@ impl BlockWriter {
             let slice = &ch_full[start..end];
             let first_val = slice[0];
             let first_bits = first_val.to_bits();
+            self.payload.push(CODEC_DEXOR);
             self.payload.extend_from_slice(&first_bits.to_le_bytes());
 
             let f0 = first_val as f64;
@@ -556,6 +566,7 @@ fn encode_f64_block_into(
     end: usize,
     payload: &mut Vec<u8>,
     bit_scratch: &mut VecBitWriter,
+    xor_scratch: &mut VecBitWriter,
 ) -> Result<BlockIndexEntry, SeriesError> {
     let block_offset = u64::try_from(payload.len()).map_err(|_| SeriesError::Overflow)?;
     let (t_first_ms, t_last_ms) = encode_timestamps_into(ts, payload, bit_scratch)?;
@@ -565,7 +576,6 @@ fn encode_f64_block_into(
         let slice = &ch_full[start..end];
         let first_val = slice[0];
         let first_bits = first_val.to_bits();
-        payload.extend_from_slice(&first_bits.to_le_bytes());
 
         #[cfg(feature = "simd")]
         let (vmin, vmax) = crate::simd::minmax_f64(slice);
@@ -594,16 +604,38 @@ fn encode_f64_block_into(
         };
 
         bit_scratch.clear();
+        let mut chosen_codec = CODEC_DEXOR;
         if slice.len() > 1 {
             let mut state = DeXorValueStateF64::new();
             state.init_first_encoder(first_bits);
             state.encode_block_slice(&slice[1..], bit_scratch)?;
             bit_scratch.flush()?;
+
+            // Adaptive Binary-XOR fallback: trigger ONLY when DeXOR averages > 44 bits/val
+            // (high-precision 53-bit streams); zero overhead on decimal sensor channels.
+            let dexor_bits = bit_scratch.bits_written();
+            let threshold_bits = ((slice.len() - 1) as u64).saturating_mul(44);
+            if dexor_bits > threshold_bits {
+                xor_scratch.clear();
+                encode_binary_xor_f64_block(first_bits, &slice[1..], xor_scratch)?;
+                xor_scratch.flush()?;
+                if xor_scratch.bits_written() < dexor_bits {
+                    chosen_codec = CODEC_BINARY_XOR;
+                }
+            }
         }
+
+        payload.push(chosen_codec);
+        payload.extend_from_slice(&first_bits.to_le_bytes());
+        let active = if chosen_codec == CODEC_BINARY_XOR {
+            &*xor_scratch
+        } else {
+            &*bit_scratch
+        };
         let ch_bit_len =
-            u32::try_from(bit_scratch.bits_written()).map_err(|_| SeriesError::Overflow)?;
+            u32::try_from(active.bits_written()).map_err(|_| SeriesError::Overflow)?;
         payload.extend_from_slice(&ch_bit_len.to_le_bytes());
-        payload.extend_from_slice(bit_scratch.as_bytes());
+        payload.extend_from_slice(active.as_bytes());
         channel_minmax.push((vmin, vmax));
     }
 
@@ -684,6 +716,7 @@ pub fn pack_f64_parallel(
                 let mut local_payload = Vec::with_capacity((b_end - b_start) * bs * 2);
                 let mut local_entries = Vec::with_capacity(b_end - b_start);
                 let mut bit_scratch = VecBitWriter::with_capacity(bs * 4);
+                let mut xor_scratch = VecBitWriter::new();
                 for b in b_start..b_end {
                     let s = b * bs;
                     let e = (s + bs).min(n);
@@ -694,6 +727,7 @@ pub fn pack_f64_parallel(
                         e,
                         &mut local_payload,
                         &mut bit_scratch,
+                        &mut xor_scratch,
                     )?;
                     local_entries.push(entry);
                 }
@@ -753,7 +787,7 @@ pub fn pack_f64_parallel(
         u32::try_from(out.len() - (index_offset as usize)).map_err(|_| SeriesError::Overflow)?;
     let block_count = u32::try_from(all_entries.len()).map_err(|_| SeriesError::Overflow)?;
 
-    let mut flags = FLAG_HAS_FOOTER_INDEX;
+    let mut flags = FLAG_HAS_FOOTER_INDEX | FLAG_ADAPTIVE_XOR;
     if channel_count > 1 {
         flags |= FLAG_MULTI_CHANNEL;
     }
@@ -804,7 +838,7 @@ impl BlockReader {
         let mut timestamps = Vec::with_capacity(sample_hint);
         let mut channels: Vec<Vec<f64>> =
             (0..ch_count).map(|_| Vec::with_capacity(sample_hint)).collect();
-        decode_block_f64_into(block_bytes, channel_count, &mut timestamps, &mut channels)?;
+        decode_block_f64_into(block_bytes, channel_count, false, &mut timestamps, &mut channels)?;
         Ok(DecodedSeriesF64 {
             timestamps,
             channels,
@@ -821,7 +855,7 @@ impl BlockReader {
         let mut timestamps = Vec::with_capacity(sample_hint);
         let mut channels: Vec<Vec<f32>> =
             (0..ch_count).map(|_| Vec::with_capacity(sample_hint)).collect();
-        decode_block_f32_into(block_bytes, channel_count, &mut timestamps, &mut channels)?;
+        decode_block_f32_into(block_bytes, channel_count, false, &mut timestamps, &mut channels)?;
         Ok(DecodedSeriesF32 {
             timestamps,
             channels,
@@ -844,6 +878,7 @@ impl BlockReader {
             block_bytes,
             value_type,
             channel_count,
+            false,
             channel,
             &mut timestamps,
             &mut values,
@@ -964,11 +999,169 @@ fn decode_block_timestamps_into(
     res
 }
 
+#[derive(Clone, Copy, Default)]
+struct ParsedChF64 {
+    codec_id: u8,
+    first_bits: u64,
+    bit_len: u32,
+    start: usize,
+    end: usize,
+}
+
+#[inline]
+fn parse_f64_channel_descs_into(
+    block_bytes: &[u8],
+    mut pos: usize,
+    ch_count: usize,
+    has_adaptive_xor: bool,
+    out: &mut [ParsedChF64],
+) -> Result<(), SeriesError> {
+    let hdr_need = 12 + usize::from(has_adaptive_xor);
+    for slot in out.iter_mut().take(ch_count) {
+        if block_bytes.len().saturating_sub(pos) < hdr_need {
+            return Err(SeriesError::UnexpectedEof);
+        }
+        let codec_id = if has_adaptive_xor {
+            let id = block_bytes[pos];
+            pos += 1;
+            if id > CODEC_BINARY_XOR {
+                return Err(SeriesError::CorruptedStream("unknown F64 channel codec_id"));
+            }
+            id
+        } else {
+            CODEC_DEXOR
+        };
+        let first_bits = u64::from_le_bytes([
+            block_bytes[pos],
+            block_bytes[pos + 1],
+            block_bytes[pos + 2],
+            block_bytes[pos + 3],
+            block_bytes[pos + 4],
+            block_bytes[pos + 5],
+            block_bytes[pos + 6],
+            block_bytes[pos + 7],
+        ]);
+        pos += 8;
+        let bit_len = u32::from_le_bytes([
+            block_bytes[pos],
+            block_bytes[pos + 1],
+            block_bytes[pos + 2],
+            block_bytes[pos + 3],
+        ]);
+        pos += 4;
+        let byte_len =
+            usize::try_from((bit_len as u64).div_ceil(8)).map_err(|_| SeriesError::Overflow)?;
+        let end = pos.checked_add(byte_len).ok_or(SeriesError::Overflow)?;
+        if end > block_bytes.len() {
+            return Err(SeriesError::UnexpectedEof);
+        }
+        *slot = ParsedChF64 {
+            codec_id,
+            first_bits,
+            bit_len,
+            start: pos,
+            end,
+        };
+        pos = end;
+    }
+    if pos != block_bytes.len() {
+        return Err(SeriesError::CorruptedStream("trailing bytes in block payload"));
+    }
+    Ok(())
+}
+
+/// Decodes parsed `f64` channel descriptors into exact-length slices (`dsts[c].len() == n`),
+/// dispatching 4-channel DeXOR groups to vertical lockstep AVX2+FMA when `feature = "simd"`.
+fn decode_f64_channels_from_descs(
+    block_bytes: &[u8],
+    n: usize,
+    descs: &[ParsedChF64],
+    dsts: &mut [&mut [f64]],
+) -> Result<(), SeriesError> {
+    let ch_count = descs.len();
+    if n == 1 {
+        for (d, ch_dst) in descs.iter().zip(dsts.iter_mut()) {
+            if d.bit_len != 0 {
+                return Err(SeriesError::CorruptedStream(
+                    "non-zero channel bits for single-sample block",
+                ));
+            }
+            ch_dst[0] = f64::from_bits(d.first_bits);
+        }
+        return Ok(());
+    }
+
+    let mut c = 0usize;
+    while c < ch_count {
+        #[cfg(feature = "simd")]
+        if c + 4 <= ch_count
+            && n >= 8
+            && descs[c].codec_id == CODEC_DEXOR
+            && descs[c + 1].codec_id == CODEC_DEXOR
+            && descs[c + 2].codec_id == CODEC_DEXOR
+            && descs[c + 3].codec_id == CODEC_DEXOR
+        {
+            let d0 = descs[c];
+            let d1 = descs[c + 1];
+            let d2 = descs[c + 2];
+            let d3 = descs[c + 3];
+            let mut r0 = SliceBitReader::with_bit_len(&block_bytes[d0.start..d0.end], d0.bit_len as u64)?;
+            let mut r1 = SliceBitReader::with_bit_len(&block_bytes[d1.start..d1.end], d1.bit_len as u64)?;
+            let mut r2 = SliceBitReader::with_bit_len(&block_bytes[d2.start..d2.end], d2.bit_len as u64)?;
+            let mut r3 = SliceBitReader::with_bit_len(&block_bytes[d3.start..d3.end], d3.bit_len as u64)?;
+            let [s0, s1, s2, s3] = &mut dsts[c..c + 4] else {
+                unreachable!()
+            };
+            if let Some(res) = crate::simd::try_decode_f64_4ch_simd(
+                [d0.first_bits, d1.first_bits, d2.first_bits, d3.first_bits],
+                [&mut r0, &mut r1, &mut r2, &mut r3],
+                [*s0, *s1, *s2, *s3],
+            ) {
+                res?;
+                if r0.bits_remaining() != 0
+                    || r1.bits_remaining() != 0
+                    || r2.bits_remaining() != 0
+                    || r3.bits_remaining() != 0
+                {
+                    return Err(SeriesError::CorruptedStream(
+                        "trailing bits in F64 channel payload",
+                    ));
+                }
+                c += 4;
+                continue;
+            }
+        }
+
+        let d = descs[c];
+        let mut reader =
+            SliceBitReader::with_bit_len(&block_bytes[d.start..d.end], d.bit_len as u64)?;
+        match d.codec_id {
+            CODEC_DEXOR => {
+                DeXorValueStateF64::decode_block_into_slice(d.first_bits, &mut reader, dsts[c])?;
+            }
+            CODEC_BINARY_XOR => {
+                decode_binary_xor_f64_into_slice(d.first_bits, &mut reader, dsts[c])?;
+            }
+            _ => {
+                return Err(SeriesError::CorruptedStream("unknown F64 channel codec_id"));
+            }
+        }
+        if reader.bits_remaining() != 0 {
+            return Err(SeriesError::CorruptedStream(
+                "trailing bits in F64 channel payload",
+            ));
+        }
+        c += 1;
+    }
+    Ok(())
+}
+
 /// Decodes one `f64` block directly into exact-length output slices (used by both serial and
 /// parallel archive decoders).
 fn decode_block_f64_into_slices(
     block_bytes: &[u8],
     channel_count: u32,
+    has_adaptive_xor: bool,
     out_ts: &mut [i64],
     out_channels: &mut [&mut [f64]],
     off: usize,
@@ -978,65 +1171,37 @@ fn decode_block_f64_into_slices(
     if out_channels.len() != ch_count {
         return Err(SeriesError::InvalidChannelCount);
     }
-    let (sample_count, mut pos) =
+    let (sample_count, pos) =
         decode_block_timestamps_into_slice(block_bytes, &mut out_ts[off..off + expected_n])?;
     let n = sample_count as usize;
     if n != expected_n {
         return Err(SeriesError::CorruptedStream("decoded sample count mismatch"));
     }
 
-    for ch_buf in out_channels.iter_mut() {
-        let ch_dst = &mut ch_buf[off..off + expected_n];
-        if block_bytes.len().saturating_sub(pos) < 12 {
-            return Err(SeriesError::UnexpectedEof);
-        }
-        let first_bits = u64::from_le_bytes([
-            block_bytes[pos],
-            block_bytes[pos + 1],
-            block_bytes[pos + 2],
-            block_bytes[pos + 3],
-            block_bytes[pos + 4],
-            block_bytes[pos + 5],
-            block_bytes[pos + 6],
-            block_bytes[pos + 7],
-        ]);
-        pos += 8;
-        let bit_len = u32::from_le_bytes([
-            block_bytes[pos],
-            block_bytes[pos + 1],
-            block_bytes[pos + 2],
-            block_bytes[pos + 3],
-        ]);
-        pos += 4;
-        let byte_len =
-            usize::try_from((bit_len as u64).div_ceil(8)).map_err(|_| SeriesError::Overflow)?;
-        let end = pos.checked_add(byte_len).ok_or(SeriesError::Overflow)?;
-        if end > block_bytes.len() {
-            return Err(SeriesError::UnexpectedEof);
-        }
+    let mut stack_descs = [ParsedChF64::default(); 16];
+    let mut heap_descs = Vec::new();
+    let descs: &mut [ParsedChF64] = if ch_count <= stack_descs.len() {
+        &mut stack_descs[..ch_count]
+    } else {
+        heap_descs.resize(ch_count, ParsedChF64::default());
+        &mut heap_descs
+    };
+    parse_f64_channel_descs_into(block_bytes, pos, ch_count, has_adaptive_xor, descs)?;
 
-        if n > 1 {
-            let mut reader = SliceBitReader::with_bit_len(&block_bytes[pos..end], bit_len as u64)?;
-            DeXorValueStateF64::decode_block_into_slice(first_bits, &mut reader, ch_dst)?;
-            if reader.bits_remaining() != 0 {
-                return Err(SeriesError::CorruptedStream(
-                    "trailing bits in F64 channel payload",
-                ));
-            }
-        } else {
-            if bit_len != 0 {
-                return Err(SeriesError::CorruptedStream(
-                    "non-zero channel bits for single-sample block",
-                ));
-            }
-            ch_dst[0] = f64::from_bits(first_bits);
+    if ch_count <= 16 {
+        let mut sub_slices: [&mut [f64]; 16] = Default::default();
+        for (dst_slot, ch_buf) in sub_slices.iter_mut().zip(out_channels.iter_mut()) {
+            *dst_slot = &mut ch_buf[off..off + expected_n];
         }
-        pos = end;
+        decode_f64_channels_from_descs(block_bytes, n, descs, &mut sub_slices[..ch_count])?;
+    } else {
+        let mut sub_slices: Vec<&mut [f64]> = out_channels
+            .iter_mut()
+            .map(|ch_buf| &mut ch_buf[off..off + expected_n])
+            .collect();
+        decode_f64_channels_from_descs(block_bytes, n, descs, &mut sub_slices)?;
     }
 
-    if pos != block_bytes.len() {
-        return Err(SeriesError::CorruptedStream("trailing bytes in block payload"));
-    }
     Ok(sample_count)
 }
 
@@ -1044,6 +1209,7 @@ fn decode_block_f64_into_slices(
 fn decode_block_f64_into(
     block_bytes: &[u8],
     channel_count: u32,
+    has_adaptive_xor: bool,
     out_ts: &mut Vec<i64>,
     out_channels: &mut [Vec<f64>],
 ) -> Result<u32, SeriesError> {
@@ -1051,72 +1217,66 @@ fn decode_block_f64_into(
     if out_channels.len() != ch_count {
         return Err(SeriesError::InvalidChannelCount);
     }
-    let (sample_count, mut pos) = decode_block_timestamps_into(block_bytes, out_ts)?;
+    let (sample_count, pos) = decode_block_timestamps_into(block_bytes, out_ts)?;
     let n = sample_count as usize;
 
-    for ch_out in out_channels.iter_mut() {
-        if block_bytes.len().saturating_sub(pos) < 12 {
-            return Err(SeriesError::UnexpectedEof);
-        }
-        let first_bits = u64::from_le_bytes([
-            block_bytes[pos],
-            block_bytes[pos + 1],
-            block_bytes[pos + 2],
-            block_bytes[pos + 3],
-            block_bytes[pos + 4],
-            block_bytes[pos + 5],
-            block_bytes[pos + 6],
-            block_bytes[pos + 7],
-        ]);
-        pos += 8;
-        let bit_len = u32::from_le_bytes([
-            block_bytes[pos],
-            block_bytes[pos + 1],
-            block_bytes[pos + 2],
-            block_bytes[pos + 3],
-        ]);
-        pos += 4;
-        let byte_len =
-            usize::try_from((bit_len as u64).div_ceil(8)).map_err(|_| SeriesError::Overflow)?;
-        let end = pos.checked_add(byte_len).ok_or(SeriesError::Overflow)?;
-        if end > block_bytes.len() {
-            return Err(SeriesError::UnexpectedEof);
-        }
+    let mut stack_descs = [ParsedChF64::default(); 16];
+    let mut heap_descs = Vec::new();
+    let descs: &mut [ParsedChF64] = if ch_count <= stack_descs.len() {
+        &mut stack_descs[..ch_count]
+    } else {
+        heap_descs.resize(ch_count, ParsedChF64::default());
+        &mut heap_descs
+    };
+    parse_f64_channel_descs_into(block_bytes, pos, ch_count, has_adaptive_xor, descs)?;
 
-        let base = ch_out.len();
-        ch_out.resize(base + n, 0.0);
-        if n > 1 {
-            let mut reader = SliceBitReader::with_bit_len(&block_bytes[pos..end], bit_len as u64)?;
-            let res = DeXorValueStateF64::decode_block_into_slice(
-                first_bits,
-                &mut reader,
-                &mut ch_out[base..base + n],
-            );
-            if let Err(e) = res {
-                ch_out.truncate(base);
-                return Err(e);
-            }
-            if reader.bits_remaining() != 0 {
-                ch_out.truncate(base);
-                return Err(SeriesError::CorruptedStream(
-                    "trailing bits in F64 channel payload",
-                ));
-            }
-        } else {
-            if bit_len != 0 {
-                ch_out.truncate(base);
-                return Err(SeriesError::CorruptedStream(
-                    "non-zero channel bits for single-sample block",
-                ));
-            }
-            ch_out[base] = f64::from_bits(first_bits);
+    let mut bases = [0usize; 16];
+    let mut heap_bases = Vec::new();
+    if ch_count <= 16 {
+        for (c, ch_out) in out_channels.iter_mut().enumerate() {
+            bases[c] = ch_out.len();
+            ch_out.resize(bases[c] + n, 0.0);
         }
-        pos = end;
+        let res = {
+            let mut sub_slices: [&mut [f64]; 16] = Default::default();
+            for ((dst_slot, ch_out), &base) in sub_slices
+                .iter_mut()
+                .zip(out_channels.iter_mut())
+                .zip(bases.iter())
+            {
+                *dst_slot = &mut ch_out[base..base + n];
+            }
+            decode_f64_channels_from_descs(block_bytes, n, descs, &mut sub_slices[..ch_count])
+        };
+        if let Err(e) = res {
+            for (ch_out, &base) in out_channels.iter_mut().zip(bases.iter()) {
+                ch_out.truncate(base);
+            }
+            return Err(e);
+        }
+    } else {
+        heap_bases.reserve(ch_count);
+        for ch_out in out_channels.iter_mut() {
+            let base = ch_out.len();
+            heap_bases.push(base);
+            ch_out.resize(base + n, 0.0);
+        }
+        let res = {
+            let mut sub_slices: Vec<&mut [f64]> = out_channels
+                .iter_mut()
+                .zip(heap_bases.iter())
+                .map(|(ch_out, &base)| &mut ch_out[base..base + n])
+                .collect();
+            decode_f64_channels_from_descs(block_bytes, n, descs, &mut sub_slices)
+        };
+        if let Err(e) = res {
+            for (ch_out, &base) in out_channels.iter_mut().zip(heap_bases.iter()) {
+                ch_out.truncate(base);
+            }
+            return Err(e);
+        }
     }
 
-    if pos != block_bytes.len() {
-        return Err(SeriesError::CorruptedStream("trailing bytes in block payload"));
-    }
     Ok(sample_count)
 }
 
@@ -1124,6 +1284,7 @@ fn decode_block_f64_into(
 fn decode_block_f32_into(
     block_bytes: &[u8],
     channel_count: u32,
+    has_adaptive_xor: bool,
     out_ts: &mut Vec<i64>,
     out_channels: &mut [Vec<f32>],
 ) -> Result<u32, SeriesError> {
@@ -1133,10 +1294,18 @@ fn decode_block_f32_into(
     }
     let (sample_count, mut pos) = decode_block_timestamps_into(block_bytes, out_ts)?;
     let n = sample_count as usize;
+    let hdr_need = 8 + usize::from(has_adaptive_xor);
 
     for ch_out in out_channels.iter_mut() {
-        if block_bytes.len().saturating_sub(pos) < 8 {
+        if block_bytes.len().saturating_sub(pos) < hdr_need {
             return Err(SeriesError::UnexpectedEof);
+        }
+        if has_adaptive_xor {
+            let codec_id = block_bytes[pos];
+            pos += 1;
+            if codec_id != CODEC_DEXOR {
+                return Err(SeriesError::CorruptedStream("unsupported F32 channel codec_id"));
+            }
         }
         let first_bits = u32::from_le_bytes([
             block_bytes[pos],
@@ -1201,6 +1370,7 @@ fn decode_block_channel_as_f64_into(
     block_bytes: &[u8],
     value_type: ValueType,
     channel_count: u32,
+    has_adaptive_xor: bool,
     channel: usize,
     out_ts: &mut Vec<i64>,
     out_vals: &mut Vec<f64>,
@@ -1211,12 +1381,19 @@ fn decode_block_channel_as_f64_into(
     let (sample_count, mut pos) = decode_block_timestamps_into(block_bytes, out_ts)?;
     let n = sample_count as usize;
     let first_width = value_type.byte_width();
+    let hdr_bytes = usize::from(has_adaptive_xor) + first_width + 4;
 
     for ch_idx in 0..(channel_count as usize) {
-        let hdr_bytes = first_width + 4;
         if block_bytes.len().saturating_sub(pos) < hdr_bytes {
             return Err(SeriesError::UnexpectedEof);
         }
+        let codec_id = if has_adaptive_xor {
+            let id = block_bytes[pos];
+            pos += 1;
+            id
+        } else {
+            CODEC_DEXOR
+        };
         let first_pos = pos;
         pos += first_width;
         let bit_len = u32::from_le_bytes([
@@ -1251,11 +1428,19 @@ fn decode_block_channel_as_f64_into(
                     if n > 1 {
                         let mut reader =
                             SliceBitReader::with_bit_len(&block_bytes[pos..end], bit_len as u64)?;
-                        let res = DeXorValueStateF64::decode_block_into_slice(
-                            first_bits,
-                            &mut reader,
-                            &mut out_vals[base..base + n],
-                        );
+                        let res = match codec_id {
+                            CODEC_DEXOR => DeXorValueStateF64::decode_block_into_slice(
+                                first_bits,
+                                &mut reader,
+                                &mut out_vals[base..base + n],
+                            ),
+                            CODEC_BINARY_XOR => decode_binary_xor_f64_into_slice(
+                                first_bits,
+                                &mut reader,
+                                &mut out_vals[base..base + n],
+                            ),
+                            _ => Err(SeriesError::CorruptedStream("unknown F64 channel codec_id")),
+                        };
                         if let Err(e) = res {
                             out_vals.truncate(base);
                             return Err(e);
@@ -1267,6 +1452,12 @@ fn decode_block_channel_as_f64_into(
                             ));
                         }
                     } else {
+                        if codec_id > CODEC_BINARY_XOR {
+                            out_vals.truncate(base);
+                            return Err(SeriesError::CorruptedStream(
+                                "unknown F64 channel codec_id",
+                            ));
+                        }
                         if bit_len != 0 {
                             out_vals.truncate(base);
                             return Err(SeriesError::CorruptedStream(
@@ -1277,6 +1468,11 @@ fn decode_block_channel_as_f64_into(
                     }
                 }
                 ValueType::F32 => {
+                    if codec_id != CODEC_DEXOR {
+                        return Err(SeriesError::CorruptedStream(
+                            "unsupported F32 channel codec_id",
+                        ));
+                    }
                     let first_bits = u32::from_le_bytes([
                         block_bytes[first_pos],
                         block_bytes[first_pos + 1],
@@ -1367,7 +1563,9 @@ impl<'a> SspArchive<'a> {
         }
         let entry_len = usize::try_from(entry_len_u64).map_err(|_| SeriesError::Overflow)?;
 
-        let per_ch_min = (header.value_type.byte_width() as u64) + 4;
+        let has_adaptive_xor = (header.flags & FLAG_ADAPTIVE_XOR) != 0;
+        let per_ch_min =
+            (header.value_type.byte_width() as u64) + 4 + u64::from(has_adaptive_xor);
         let min_block_bytes = (MIN_BLOCK_PAYLOAD_HEADER as u64)
             .checked_add(
                 (header.channel_count as u64)
@@ -1471,11 +1669,18 @@ impl<'a> SspArchive<'a> {
         &self.header
     }
 
-    /// Extracts zero-copy per-`(block, channel)` DeXOR bitstream descriptors pointing directly
-    /// into [`Self::raw_bytes`] for GPU compute dispatch or custom parallel decoders.
+    /// Returns `true` if the archive encodes per-channel `codec_id` bytes (`FLAG_ADAPTIVE_XOR`).
+    #[inline]
+    pub const fn has_adaptive_xor(&self) -> bool {
+        (self.header.flags & FLAG_ADAPTIVE_XOR) != 0
+    }
+
+    /// Extracts zero-copy per-`(block, channel)` DeXOR / Binary-XOR bitstream descriptors pointing
+    /// directly into [`Self::raw_bytes`] for GPU compute dispatch or custom parallel decoders.
     pub fn channel_bitstream_slices(&self) -> Result<Vec<BlockChannelSlice>, SeriesError> {
         let ch_count = self.header.channel_count as usize;
         let first_width = self.header.value_type.byte_width();
+        let has_adaptive_xor = self.has_adaptive_xor();
         let total_descs = self
             .blocks
             .len()
@@ -1514,6 +1719,24 @@ impl<'a> SspArchive<'a> {
             let block_index = u32::try_from(b_idx).map_err(|_| SeriesError::Overflow)?;
 
             for ch_idx in 0..ch_count {
+                let codec_id = if has_adaptive_xor {
+                    if pos >= block.len() {
+                        return Err(SeriesError::UnexpectedEof);
+                    }
+                    let id = block[pos];
+                    pos += 1;
+                    match self.header.value_type {
+                        ValueType::F64 if id <= CODEC_BINARY_XOR => id,
+                        ValueType::F32 if id == CODEC_DEXOR => id,
+                        _ => {
+                            return Err(SeriesError::CorruptedStream(
+                                "unsupported channel codec_id",
+                            ));
+                        }
+                    }
+                } else {
+                    CODEC_DEXOR
+                };
                 let hdr_end = pos
                     .checked_add(first_width)
                     .and_then(|p| p.checked_add(4))
@@ -1567,6 +1790,7 @@ impl<'a> SspArchive<'a> {
                     out_sample_offset,
                     sample_count,
                     value_type: self.header.value_type,
+                    codec_id,
                 });
                 pos = ch_end;
             }
@@ -1707,6 +1931,7 @@ impl<'a> SspArchive<'a> {
     /// Verifies CRC-32C and full decodability of every block in the archive.
     pub fn verify(&self) -> Result<(), SeriesError> {
         let ch_count = self.header.channel_count as usize;
+        let has_adaptive_xor = self.has_adaptive_xor();
         let mut ts_scratch = Vec::new();
         match self.header.value_type {
             ValueType::F64 => {
@@ -1720,6 +1945,7 @@ impl<'a> SspArchive<'a> {
                     let count = decode_block_f64_into(
                         block_bytes,
                         self.header.channel_count,
+                        has_adaptive_xor,
                         &mut ts_scratch,
                         &mut ch_scratch,
                     )?;
@@ -1741,6 +1967,7 @@ impl<'a> SspArchive<'a> {
                     let count = decode_block_f32_into(
                         block_bytes,
                         self.header.channel_count,
+                        has_adaptive_xor,
                         &mut ts_scratch,
                         &mut ch_scratch,
                     )?;
@@ -1761,6 +1988,7 @@ impl<'a> SspArchive<'a> {
         let mut val_bits = 0u64;
         let mut payload_bytes = 0u64;
         let first_width = self.header.value_type.byte_width();
+        let codec_width = usize::from(self.has_adaptive_xor());
         let first_val_bits = (first_width as u64) * 8;
 
         for entry in &self.blocks {
@@ -1794,13 +2022,14 @@ impl<'a> SspArchive<'a> {
             }
             for _ in 0..self.header.channel_count {
                 let hdr_end = pos
-                    .checked_add(first_width)
+                    .checked_add(codec_width)
+                    .and_then(|p| p.checked_add(first_width))
                     .and_then(|p| p.checked_add(4))
                     .ok_or(SeriesError::Overflow)?;
                 if hdr_end > block.len() {
                     return Err(SeriesError::UnexpectedEof);
                 }
-                let bit_len_pos = pos + first_width;
+                let bit_len_pos = pos + codec_width + first_width;
                 let ch_bit_len = u32::from_le_bytes([
                     block[bit_len_pos],
                     block[bit_len_pos + 1],
@@ -1883,6 +2112,7 @@ impl<'a> SspArchive<'a> {
                     }
                 }
 
+                let has_adaptive_xor = self.has_adaptive_xor();
                 let mut ch_slices: Vec<&mut [f64]> =
                     out.channels.iter_mut().map(Vec::as_mut_slice).collect();
                 let mut off = 0usize;
@@ -1892,6 +2122,7 @@ impl<'a> SspArchive<'a> {
                         decode_block_f64_into_slices(
                             block_bytes,
                             self.header.channel_count,
+                            has_adaptive_xor,
                             &mut out.timestamps,
                             &mut ch_slices,
                             off,
@@ -1929,11 +2160,13 @@ impl<'a> SspArchive<'a> {
             }
         }
 
+        let has_adaptive_xor = self.has_adaptive_xor();
         for idx in 0..self.blocks.len() {
             let block_bytes = self.verified_block_slice(idx)?;
             decode_block_f64_into(
                 block_bytes,
                 self.header.channel_count,
+                has_adaptive_xor,
                 &mut out.timestamps,
                 &mut out.channels,
             )?;
@@ -2039,6 +2272,7 @@ impl<'a> SspArchive<'a> {
                         decode_block_f64_into_slices(
                             block_bytes,
                             self.header.channel_count,
+                            self.has_adaptive_xor(),
                             ts_chunk,
                             &mut ch_chunks,
                             off,
@@ -2092,11 +2326,13 @@ impl<'a> SspArchive<'a> {
         let mut timestamps = Vec::with_capacity(cap);
         let mut channels: Vec<Vec<f32>> = (0..ch_count).map(|_| Vec::with_capacity(cap)).collect();
 
+        let has_adaptive_xor = self.has_adaptive_xor();
         for idx in 0..self.blocks.len() {
             let block_bytes = self.verified_block_slice(idx)?;
             decode_block_f32_into(
                 block_bytes,
                 self.header.channel_count,
+                has_adaptive_xor,
                 &mut timestamps,
                 &mut channels,
             )?;
@@ -2150,6 +2386,7 @@ impl<'a> SspArchive<'a> {
         let mut tmp_ts = Vec::new();
         let mut tmp_ch: Vec<Vec<f64>> = Vec::new();
 
+        let has_adaptive_xor = self.has_adaptive_xor();
         for idx in indices {
             let entry = &self.blocks[idx];
             let block_bytes = self.verified_block_slice(idx)?;
@@ -2157,6 +2394,7 @@ impl<'a> SspArchive<'a> {
                 decode_block_f64_into(
                     block_bytes,
                     self.header.channel_count,
+                    has_adaptive_xor,
                     &mut out.timestamps,
                     &mut out.channels,
                 )?;
@@ -2172,6 +2410,7 @@ impl<'a> SspArchive<'a> {
                 decode_block_f64_into(
                     block_bytes,
                     self.header.channel_count,
+                    has_adaptive_xor,
                     &mut tmp_ts,
                     &mut tmp_ch,
                 )?;
@@ -2249,6 +2488,7 @@ impl<'a> SspArchive<'a> {
                         (0..ch_count).map(|_| Vec::with_capacity(cap)).collect();
                     let mut tmp_ts = Vec::new();
                     let mut tmp_ch: Vec<Vec<f64>> = Vec::new();
+                    let has_adaptive_xor = self.has_adaptive_xor();
                     for &idx in slice {
                         let entry = &self.blocks[idx];
                         let block_bytes = self.verified_block_slice(idx)?;
@@ -2256,6 +2496,7 @@ impl<'a> SspArchive<'a> {
                             decode_block_f64_into(
                                 block_bytes,
                                 self.header.channel_count,
+                                has_adaptive_xor,
                                 &mut ts,
                                 &mut chs,
                             )?;
@@ -2271,6 +2512,7 @@ impl<'a> SspArchive<'a> {
                             decode_block_f64_into(
                                 block_bytes,
                                 self.header.channel_count,
+                                has_adaptive_xor,
                                 &mut tmp_ts,
                                 &mut tmp_ch,
                             )?;
@@ -2349,6 +2591,7 @@ impl<'a> SspArchive<'a> {
         let mut tmp_ts = Vec::new();
         let mut tmp_ch: Vec<Vec<f32>> = Vec::new();
 
+        let has_adaptive_xor = self.has_adaptive_xor();
         for idx in indices {
             let entry = &self.blocks[idx];
             let block_bytes = self.verified_block_slice(idx)?;
@@ -2356,6 +2599,7 @@ impl<'a> SspArchive<'a> {
                 decode_block_f32_into(
                     block_bytes,
                     self.header.channel_count,
+                    has_adaptive_xor,
                     &mut timestamps,
                     &mut channels,
                 )?;
@@ -2371,6 +2615,7 @@ impl<'a> SspArchive<'a> {
                 decode_block_f32_into(
                     block_bytes,
                     self.header.channel_count,
+                    has_adaptive_xor,
                     &mut tmp_ts,
                     &mut tmp_ch,
                 )?;
@@ -2417,6 +2662,7 @@ impl<'a> SspArchive<'a> {
         let mut tmp_ts = Vec::new();
         let mut tmp_vals = Vec::new();
 
+        let has_adaptive_xor = self.has_adaptive_xor();
         for idx in indices {
             let entry = &self.blocks[idx];
             let block_bytes = self.verified_block_slice(idx)?;
@@ -2425,6 +2671,7 @@ impl<'a> SspArchive<'a> {
                     block_bytes,
                     self.header.value_type,
                     self.header.channel_count,
+                    has_adaptive_xor,
                     channel,
                     &mut timestamps,
                     &mut values,
@@ -2436,6 +2683,7 @@ impl<'a> SspArchive<'a> {
                     block_bytes,
                     self.header.value_type,
                     self.header.channel_count,
+                    has_adaptive_xor,
                     channel,
                     &mut tmp_ts,
                     &mut tmp_vals,
@@ -2500,6 +2748,7 @@ impl<'a> SspArchive<'a> {
                     block_bytes,
                     self.header.value_type,
                     self.header.channel_count,
+                    self.has_adaptive_xor(),
                     channel,
                     &mut tmp_ts,
                     &mut tmp_vals,

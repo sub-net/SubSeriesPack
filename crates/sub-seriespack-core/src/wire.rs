@@ -19,8 +19,18 @@ pub const SSP1_HEADER_LEN: usize = 40;
 pub const FLAG_MULTI_CHANNEL: u8 = 1 << 0;
 /// Header flag bit 1: set when a footer Block Directory is present at `index_offset`.
 pub const FLAG_HAS_FOOTER_INDEX: u8 = 1 << 1;
+/// Header flag bit 2: set when each block channel header begins with a 1-byte `codec_id`
+/// (`0 = DeXOR`, `1 = Gorilla Binary-XOR`). Older archives with bit 2 clear decode seamlessly
+/// as `codec_id = 0`.
+pub const FLAG_ADAPTIVE_XOR: u8 = 1 << 2;
 /// Mask of all recognized header flag bits.
-pub const KNOWN_FLAGS_MASK: u8 = FLAG_MULTI_CHANNEL | FLAG_HAS_FOOTER_INDEX;
+pub const KNOWN_FLAGS_MASK: u8 =
+    FLAG_MULTI_CHANNEL | FLAG_HAS_FOOTER_INDEX | FLAG_ADAPTIVE_XOR;
+
+/// Per-channel codec identifier: DeXOR decimal-space XOR (`arxiv:2601.00695`).
+pub const CODEC_DEXOR: u8 = 0;
+/// Per-channel codec identifier: Gorilla `u64` Binary-XOR (used adaptively on high-precision streams).
+pub const CODEC_BINARY_XOR: u8 = 1;
 
 /// Default sample count per independently decodable block.
 pub const DEFAULT_BLOCK_SAMPLES: u32 = 1024;

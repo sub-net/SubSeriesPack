@@ -48,6 +48,13 @@ fn gpu_parity_all_four_profiles_f64_f32_and_timestamps() {
         let ch_slices: Vec<&[f64]> = trace.channels.iter().map(Vec::as_slice).collect();
         let ssp_f64 = pack_f64(&trace.jittered_timestamps_ms, &ch_slices, 1024).unwrap();
         let cpu_arch = SspArchive::open(&ssp_f64).unwrap();
+        if *name == "high_precision_dp16" {
+            let slices = cpu_arch.channel_bitstream_slices().unwrap();
+            assert!(
+                slices.iter().any(|s| s.codec_id == 1),
+                "expected adaptive Binary-XOR (codec_id=1) to trigger on high_precision_dp16"
+            );
+        }
         let cpu_f64 = cpu_arch.decode_all_f64().unwrap();
 
         // 1. 100% bit-exact F64 decode on GPU.
@@ -239,5 +246,92 @@ fn gpu_parity_pathological_ieee754_and_timestamp_extremes() {
             want.to_bits(),
             got.to_bits()
         );
+    }
+}
+
+#[test]
+fn gpu_parity_streamed_ping_pong_chunks() {
+    let Some((device, queue, dec)) = init_gpu() else {
+        return;
+    };
+    let profiles = [
+        generate_synthetic_trace(1_024),
+        generate_high_precision_dp16_trace(1_024),
+        generate_noisy_decimal_dp6_trace(1_024),
+        generate_multiscale_var_q_trace(1_024),
+    ];
+    let archives: Vec<Vec<u8>> = profiles
+        .iter()
+        .map(|ds| {
+            let refs: Vec<&[f64]> = ds.channels.iter().map(|c| c.as_slice()).collect();
+            pack_f64(&ds.exact_timestamps_ms, &refs, 256).unwrap()
+        })
+        .collect();
+    let prepared: Vec<sub_seriespack_gpu::PreparedArchive> = archives
+        .iter()
+        .map(|ssp| sub_seriespack_gpu::prepare_archive(ssp, false).unwrap())
+        .collect();
+    let prep_refs: Vec<&sub_seriespack_gpu::PreparedArchive> = prepared.iter().collect();
+
+    let out_bufs: Vec<wgpu::Buffer> = prepared
+        .iter()
+        .map(|p| {
+            let byte_len = u64::from(p.total_samples) * u64::from(p.channel_count) * 8;
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("streamed-parity-out"),
+                size: byte_len,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            })
+        })
+        .collect();
+    let out_refs: Vec<&wgpu::Buffer> = out_bufs.iter().collect();
+
+    dec.decode_f64_exact_streamed(&device, &queue, &prep_refs, &out_refs)
+        .unwrap();
+
+    for (ci, (ds, (prep, buf))) in profiles
+        .iter()
+        .zip(prepared.iter().zip(out_bufs.iter()))
+        .enumerate()
+    {
+        let byte_len = u64::from(prep.total_samples) * u64::from(prep.channel_count) * 8;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("streamed-parity-staging"),
+            size: byte_len,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        enc.copy_buffer_to_buffer(buf, 0, &staging, 0, byte_len);
+        queue.submit([enc.finish()]);
+
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        device.poll(wgpu::Maintain::Wait);
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range();
+        let got: Vec<f64> = data
+            .chunks_exact(8)
+            .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        drop(data);
+        staging.unmap();
+
+        let n = ds.exact_timestamps_ms.len();
+        for ch in 0..ds.channels.len() {
+            for i in 0..n {
+                let want = ds.channels[ch][i];
+                let actual = got[ch * n + i];
+                assert_eq!(
+                    want.to_bits(),
+                    actual.to_bits(),
+                    "streamed chunk {ci} ch={ch} [{i}] mismatch: want={want} vs got={actual}"
+                );
+            }
+        }
     }
 }

@@ -344,4 +344,47 @@ fn main() {
         &ch_8y,
         256,
     );
+
+    // Double-buffered chunked PCIe streaming benchmark: 8 × 1-year independent archives.
+    for block_samples in [DEFAULT_BLOCK_SAMPLES, 256u32] {
+        let f64_slices_1y: Vec<&[f64]> = ch_1y.iter().map(Vec::as_slice).collect();
+        let ssp_1y = pack_f64(&ts_1y, &f64_slices_1y, block_samples).expect("pack 1y");
+        let prep_1y = prepare_archive(&ssp_1y, true).expect("prepare 1y");
+        let chunk_out_bytes = (ts_1y.len() * ch_1y.len() * 8) as u64;
+        let out_bufs: Vec<wgpu::Buffer> = (0..8)
+            .map(|i| {
+                dec.create_output_buffer(&device, &format!("stream-out-{i}"), chunk_out_bytes, true)
+                    .unwrap()
+            })
+            .collect();
+        let out_refs: Vec<&wgpu::Buffer> = out_bufs.iter().collect();
+        let chunk_refs = vec![&prep_1y; 8];
+
+        // Verify bit-exact parity on streamed chunk 7 before timing.
+        dec.decode_f64_exact_streamed(&device, &queue, &chunk_refs, &out_refs)
+            .unwrap();
+        let rb = readback_bytes(&device, &queue, &out_bufs[7], chunk_out_bytes).unwrap();
+        let got = unpack_f64_columns(&rb, ch_1y.len(), ts_1y.len());
+        for (ci, (c, g)) in ch_1y.iter().zip(got.iter()).enumerate() {
+            for (i, (&cv, &gv)) in c.iter().zip(g.iter()).enumerate() {
+                assert_eq!(cv.to_bits(), gv.to_bits(), "streamed mismatch ch{ci}[{i}]");
+            }
+        }
+
+        let stream_ms = median_ms(2, 7, || {
+            dec.decode_f64_exact_streamed(&device, &queue, &chunk_refs, &out_refs)
+                .unwrap();
+        });
+        let total_raw = chunk_out_bytes * 8;
+        let total_comp = ssp_1y.len() * 8;
+        let stream_gbs = (total_raw as f64) / (stream_ms * 1_000_000.0);
+        println!(
+            "\n## Double-Buffered Streamed PCIe (8 × 1-Year, block={block_samples}, {:.2} MB upload -> {:.2} MB VRAM f64)",
+            total_comp as f64 / 1_000_000.0,
+            total_raw as f64 / 1_000_000.0,
+        );
+        println!(
+            "- `decode_f64_exact_streamed`: {stream_ms:.3} ms / **{stream_gbs:.2} GB/s** (overlapped upload + kernel, bit-exact verified)"
+        );
+    }
 }

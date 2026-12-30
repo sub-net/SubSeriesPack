@@ -64,7 +64,7 @@ pub struct BlockChannelDesc {
     pub out_offset: u32,
     /// Number of samples in this block.
     pub sample_count: u32,
-    /// Value type flag (`0 = F64`, `1 = F32`).
+    /// Value type flag (`bits 0..7`: `0 = F64`, `1 = F32`; `bits 8..15`: `codec_id` `0 = DeXOR`, `1 = Binary-XOR`).
     pub flags: u32,
     /// Padding to 32-byte alignment.
     pub _pad: u32,
@@ -254,7 +254,7 @@ pub fn prepare_archive(ssp: &[u8], verify_crc: bool) -> Result<PreparedArchive, 
             first_hi: (s.first_value_bits >> 32) as u32,
             out_offset,
             sample_count: s.sample_count,
-            flags: s.value_type as u32,
+            flags: (s.value_type as u32) | ((s.codec_id as u32) << 8),
             _pad: 0,
         });
     }
@@ -747,6 +747,95 @@ impl SspGpuDecoder {
             channel_count: 1,
             total_samples: uploaded.total_samples,
         })
+    }
+
+    /// Double-buffered chunked PCIe streaming decode for multi-archive `SSP1` `F64` batches.
+    ///
+    /// Allocates 2 ping-pong input upload buffers (`STORAGE | COPY_DST`) sized to the largest
+    /// chunk and overlaps compressed chunk DMA uploads (`queue.write_buffer`) with GPU compute
+    /// execution into `out_buffers[i]` before waiting once at completion.
+    pub fn decode_f64_exact_streamed(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        chunks: &[&PreparedArchive],
+        out_buffers: &[&wgpu::Buffer],
+    ) -> Result<(), GpuError> {
+        if chunks.len() != out_buffers.len() {
+            return Err(GpuError::BufferMap(format!(
+                "chunks length ({}) != out_buffers length ({})",
+                chunks.len(),
+                out_buffers.len()
+            )));
+        }
+        if chunks.is_empty() {
+            return Ok(());
+        }
+
+        let mut max_words_bytes: u64 = 32;
+        let mut max_descs_bytes: u64 = 32;
+        for prep in chunks {
+            if prep.value_type != ValueType::F64 {
+                return Err(GpuError::InvalidValueType {
+                    expected: "F64",
+                    actual: prep.value_type,
+                });
+            }
+            max_words_bytes = max_words_bytes.max(prep.padded_words.len() as u64);
+            let db = (prep.channel_descs.len() * std::mem::size_of::<BlockChannelDesc>()) as u64;
+            max_descs_bytes = max_descs_bytes.max(db);
+        }
+        check_storage_buffer_limit(device, "streamed SSP1 words buffer", max_words_bytes)?;
+        check_storage_buffer_limit(device, "streamed channel desc buffer", max_descs_bytes)?;
+
+        let make_slot = |label_w: &str, label_d: &str| {
+            let w_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label_w),
+                size: max_words_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let d_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label_d),
+                size: max_descs_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            (w_buf, d_buf)
+        };
+        let slots = [
+            make_slot("ssp1-stream-words-0", "ssp1-stream-descs-0"),
+            make_slot("ssp1-stream-words-1", "ssp1-stream-descs-1"),
+        ];
+
+        for (ci, (prep, out_buf)) in chunks.iter().zip(out_buffers.iter()).enumerate() {
+            let slot = &slots[ci & 1];
+            queue.write_buffer(&slot.0, 0, &prep.padded_words);
+            let ch_bytes: &[u8] = if prep.channel_descs.is_empty() {
+                &[0u8; 32]
+            } else {
+                bytemuck::cast_slice(&prep.channel_descs)
+            };
+            queue.write_buffer(&slot.1, 0, ch_bytes);
+
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("ssp1-stream-decode-f64"),
+            });
+            self.record_dispatch(
+                device,
+                &mut enc,
+                &self.pipe_f64_exact,
+                &slot.0,
+                &slot.1,
+                out_buf,
+                prep.channel_descs.len() as u32,
+                "ssp1-stream-decode-f64-exact",
+            )?;
+            queue.submit(Some(enc.finish()));
+            device.poll(wgpu::Maintain::Poll);
+        }
+        device.poll(wgpu::Maintain::Wait);
+        Ok(())
     }
 
     /// Upload, decode bit-exact `f64` on GPU, and read back column-major channels to the host.

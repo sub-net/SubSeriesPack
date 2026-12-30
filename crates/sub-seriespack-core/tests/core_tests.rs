@@ -1497,3 +1497,241 @@ fn fma_div_pow10_preserves_signed_zero() {
         );
     }
 }
+
+#[test]
+fn adaptive_binary_xor_roundtrip_pathological_and_high_precision_compression() {
+    use sub_seriespack_core::dexor::{decode_binary_xor_f64_into_slice, encode_binary_xor_f64_block};
+    use sub_seriespack_core::{
+        SliceBitReader, VecBitWriter, CODEC_BINARY_XOR, CODEC_DEXOR, FLAG_ADAPTIVE_XOR,
+    };
+
+    // 1. Direct Binary-XOR bit-exact round-trip on every pathological IEEE-754 f64 pattern + random u64.
+    let mut rng = Rng64::new(0xB1A0_2026_1234_5678u64);
+    let mut patho = vec![
+        0.0f64,
+        -0.0f64,
+        0.0f64,
+        -0.0f64,
+        f64::from_bits(1),
+        f64::from_bits(0x8000_0000_0000_0001),
+        f64::MIN_POSITIVE,
+        f64::MAX,
+        f64::MIN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        f64::from_bits(0x7FF8_1234_5678_9ABC),
+        f64::from_bits(0x7FF0_0000_0000_0001), // +sNaN
+        f64::from_bits(0xFFF0_0000_0000_0042), // -sNaN
+        1.0,
+        1.0,
+        1.0,
+    ];
+    for _ in 0..512 {
+        patho.push(f64::from_bits(rng.next_u64()));
+    }
+    let mut w = VecBitWriter::new();
+    encode_binary_xor_f64_block(patho[0].to_bits(), &patho[1..], &mut w).unwrap();
+    w.flush().unwrap();
+    let mut r = SliceBitReader::with_bit_len(w.as_bytes(), w.bits_written()).unwrap();
+    let mut dec = vec![0.0f64; patho.len()];
+    decode_binary_xor_f64_into_slice(patho[0].to_bits(), &mut r, &mut dec).unwrap();
+    assert_eq!(r.bits_remaining(), 0);
+    for (i, (a, b)) in dec.iter().zip(patho.iter()).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "Binary-XOR mismatch at idx={i}");
+    }
+
+    // 2. Smooth 53-bit high-precision trajectory triggers adaptive CODEC_BINARY_XOR (< 48 b/val)
+    // while decimal sensor channel stays CODEC_DEXOR in the same archive.
+    let n = 2048usize;
+    let ts: Vec<i64> = (0..n).map(|i| 1_735_689_600_000i64 + (i as i64) * 1000).collect();
+    let mut hp = Vec::with_capacity(n);
+    let mut cur = 47.070_714_159_265_35f64;
+    for i in 0..n {
+        if i % 16 != 0 {
+            // Smooth 53-bit IEEE-754 drift (only low ~30-35 mantissa bits change per step).
+            cur += (((rng.next_u64() & 0xFFFF) as f64) - 32768.0) * 1e-11;
+        }
+        hp.push(cur);
+    }
+    let dec_sensor: Vec<f64> = (0..n).map(|i| 21.0 + ((i % 100) as f64) * 0.01).collect();
+
+    let packed = pack_f64(&ts, &[&hp, &dec_sensor], 1024).unwrap();
+    let arch = SspArchive::open(&packed).unwrap();
+    assert_ne!(arch.header().flags & FLAG_ADAPTIVE_XOR, 0);
+    let slices = arch.channel_bitstream_slices().unwrap();
+    let hp_slices: Vec<_> = slices.iter().filter(|s| s.channel_index == 0).collect();
+    let dec_slices: Vec<_> = slices.iter().filter(|s| s.channel_index == 1).collect();
+    assert!(
+        hp_slices.iter().all(|s| s.codec_id == CODEC_BINARY_XOR),
+        "expected smooth 53-bit channel to select CODEC_BINARY_XOR"
+    );
+    assert!(
+        dec_slices.iter().all(|s| s.codec_id == CODEC_DEXOR),
+        "expected decimal sensor channel to stay CODEC_DEXOR"
+    );
+    let hp_total_bits: u64 = hp_slices.iter().map(|s| s.bit_len as u64).sum();
+    let hp_bpv = (hp_total_bits as f64) / (n as f64);
+    assert!(
+        hp_bpv < 48.0,
+        "expected smooth 53-bit Binary-XOR < 48 b/val, got {hp_bpv:.2}"
+    );
+
+    // Full decode + single-channel range decode + verify all match bit-for-bit.
+    arch.verify().unwrap();
+    let decoded = arch.decode_all_f64().unwrap();
+    assert_eq!(decoded.timestamps, ts);
+    for i in 0..n {
+        assert_eq!(decoded.channels[0][i].to_bits(), hp[i].to_bits());
+        assert_eq!(decoded.channels[1][i].to_bits(), dec_sensor[i].to_bits());
+    }
+    let (r_ts, r_hp) = arch.decode_range_channel_f64(ts[100], ts[1500], 0).unwrap();
+    assert_eq!(r_ts, &ts[100..=1500]);
+    for (a, b) in r_hp.iter().zip(hp[100..=1500].iter()) {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+}
+
+#[test]
+fn legacy_archive_without_adaptive_xor_flag_decodes_seamlessly() {
+    use sub_seriespack_core::{
+        crc32c, BlockIndexEntry, DeXorValueStateF64, SspHeader, TimestampEncoder, ValueType,
+        VecBitWriter, CODEC_DEXOR, FLAG_HAS_FOOTER_INDEX, SSP1_HEADER_LEN, SSP1_VERSION,
+    };
+
+    // Manually synthesize a pre-v0.4.0 archive with FLAG_ADAPTIVE_XOR = 0 (no codec_id byte).
+    let ts: Vec<i64> = (0..128).map(|i| 1_735_689_600_000i64 + i * 1000).collect();
+    let vals: Vec<f64> = (0..128).map(|i| 20.0 + (i as f64) * 0.05).collect();
+
+    let mut raw = vec![0u8; SSP1_HEADER_LEN];
+    let block_offset = raw.len() as u64;
+    raw.extend_from_slice(&(ts.len() as u32).to_le_bytes());
+    raw.extend_from_slice(&ts[0].to_le_bytes());
+    let dt0 = ts[1] - ts[0];
+    raw.extend_from_slice(&dt0.to_le_bytes());
+    let mut bw = VecBitWriter::new();
+    let mut ts_enc = TimestampEncoder::from_block_header(ts[0], dt0, 2);
+    for &t in &ts[2..] {
+        ts_enc.push_block_next(t, &mut bw).unwrap();
+    }
+    bw.flush().unwrap();
+    raw.extend_from_slice(&(bw.bits_written() as u32).to_le_bytes());
+    raw.extend_from_slice(bw.as_bytes());
+
+    // Legacy channel layout: NO codec_id byte before first_bits!
+    let first_bits = vals[0].to_bits();
+    raw.extend_from_slice(&first_bits.to_le_bytes());
+    bw.clear();
+    let mut st = DeXorValueStateF64::new();
+    st.init_first(first_bits);
+    for &v in &vals[1..] {
+        st.encode_next(v, &mut bw).unwrap();
+    }
+    bw.flush().unwrap();
+    raw.extend_from_slice(&(bw.bits_written() as u32).to_le_bytes());
+    raw.extend_from_slice(bw.as_bytes());
+
+    let block_bytes = &raw[block_offset as usize..];
+    let entry = BlockIndexEntry {
+        t_first_ms: ts[0],
+        t_last_ms: *ts.last().unwrap(),
+        byte_offset: block_offset,
+        byte_len: block_bytes.len() as u32,
+        sample_count: ts.len() as u32,
+        channel_minmax: vec![(vals[0], *vals.last().unwrap())],
+        block_crc32: crc32c(block_bytes),
+    };
+    let index_offset = raw.len() as u64;
+    entry.encode_into(&mut raw);
+    let index_byte_len = (raw.len() as u64 - index_offset) as u32;
+    let hdr = SspHeader {
+        version: SSP1_VERSION,
+        value_type: ValueType::F64,
+        flags: FLAG_HAS_FOOTER_INDEX, // FLAG_ADAPTIVE_XOR deliberately 0
+        channel_count: 1,
+        block_count: 1,
+        total_samples: ts.len() as u64,
+        index_offset,
+        index_byte_len,
+        header_crc32: 0,
+    };
+    raw[..SSP1_HEADER_LEN].copy_from_slice(&hdr.encode());
+
+    let arch = SspArchive::open(&raw).unwrap();
+    assert!(!arch.has_adaptive_xor());
+    let slices = arch.channel_bitstream_slices().unwrap();
+    assert_eq!(slices.len(), 1);
+    assert_eq!(slices[0].codec_id, CODEC_DEXOR);
+    let dec = arch.decode_all_f64().unwrap();
+    assert_eq!(dec.timestamps, ts);
+    for (a, b) in dec.channels[0].iter().zip(vals.iter()) {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+}
+
+#[test]
+fn four_stream_vertical_decode_matches_scalar_across_mixed_scales_and_channels() {
+    // 5 channels exercising a 4-channel vertical AVX2+FMA group (ch0..ch3 with mixed q < 0,
+    // q == 0, q > 0, repeats, and exceptions) + 1 remainder channel (ch4) across multiple blocks.
+    let n = 2_500usize;
+    let mut rng = Rng64::new(0x4C44_A12F_2026_0400u64);
+    let ts: Vec<i64> = (0..n).map(|i| 1_735_689_600_000i64 + (i as i64) * 60_000).collect();
+
+    let mut ch0 = Vec::with_capacity(n); // q = -2, frequent repeats
+    let mut ch1 = Vec::with_capacity(n); // q = -6, noisy decimal + rare exceptions
+    let mut ch2 = Vec::with_capacity(n); // q = 0, exact integers
+    let mut ch3 = Vec::with_capacity(n); // q > 0 (multiples of 1000) + transitions to q = -3
+    let mut ch4 = Vec::with_capacity(n); // 5th remainder channel (high-precision Binary-XOR)
+
+    let mut v0 = 2150i64;
+    let mut v4 = 123.456_789_012_345_67f64;
+    for i in 0..n {
+        if i % 4 != 0 {
+            v0 = (v0 + rng.next_i64_range(-2, 2)).clamp(-5000, 5000);
+        }
+        ch0.push((v0 as f64) / 100.0);
+        ch1.push(if i % 113 == 0 {
+            f64::from_bits(0x7FF8_0000_0000_0000)
+        } else if i % 97 == 0 {
+            -0.0
+        } else {
+            (rng.next_i64_range(-500_000, 500_000) as f64) / 1_000_000.0
+        });
+        ch2.push(if i % 8 < 5 {
+            1000.0 + ((i / 8) as f64)
+        } else {
+            (rng.next_i64_range(-10_000, 10_000)) as f64
+        });
+        ch3.push(if i < 1200 {
+            (rng.next_i64_range(-200, 200) * 1000) as f64
+        } else {
+            (rng.next_i64_range(-2000, 2000) as f64) / 1000.0
+        });
+        v4 += (((rng.next_u64() & 0xFFFF) as f64) - 32768.0) * 1e-10;
+        ch4.push(v4);
+    }
+
+    let packed = pack_f64(&ts, &[&ch0, &ch1, &ch2, &ch3, &ch4], 512).unwrap();
+    let arch = SspArchive::open(&packed).unwrap();
+    arch.verify().unwrap();
+    let dec = arch.decode_all_f64().unwrap();
+    assert_eq!(dec.timestamps, ts);
+    let orig = [&ch0, &ch1, &ch2, &ch3, &ch4];
+    for c in 0..5 {
+        for i in 0..n {
+            assert_eq!(
+                dec.channels[c][i].to_bits(),
+                orig[c][i].to_bits(),
+                "4-stream vertical decode mismatch ch={c} idx={i}"
+            );
+        }
+    }
+    // Also verify single-channel scalar decode matches vertical decode bit-for-bit.
+    for (c, orig_ch) in orig.iter().enumerate() {
+        let (r_ts, r_v) = arch.decode_range_channel_f64(ts[0], ts[n - 1], c).unwrap();
+        assert_eq!(r_ts, ts);
+        for i in 0..n {
+            assert_eq!(r_v[i].to_bits(), orig_ch[i].to_bits());
+        }
+    }
+}

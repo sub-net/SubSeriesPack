@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use sub_seriespack_core::{
-    pack_f32, pack_f64, SspArchive, ValueType, DEFAULT_BLOCK_SAMPLES, SSP1_MAGIC,
+    pack_f32, pack_f64, pack_f64_parallel, SspArchive, ValueType, DEFAULT_BLOCK_SAMPLES, SSP1_MAGIC,
 };
 
 use format::{read_table, write_table, SeriesTable, TableFormat};
@@ -60,11 +60,11 @@ fn print_usage() {
         "sub-seriespack {ver} — lossless DeXOR streaming time-series codec (SSP1)
 
 USAGE:
-  sub-seriespack pack <in.csv|in.jsonl|-> <out.ssp> [--format csv|jsonl] [--block-samples N] [--f32]
-  sub-seriespack unpack <in.ssp> <out.csv|out.jsonl|-> [--format csv|jsonl] [--no-header]
-  sub-seriespack query <in.ssp> <t_start_ms> <t_end_ms> [--channel N] [--minmax-bins K] [--format csv|jsonl] [--no-header] [-o <out>]
+  sub-seriespack pack <in.csv|in.jsonl|-> <out.ssp> [--format csv|jsonl] [--block-samples N] [--f32] [--parallel]
+  sub-seriespack unpack <in.ssp> <out.csv|out.jsonl|-> [--format csv|jsonl] [--no-header] [--parallel]
+  sub-seriespack query <in.ssp> <t_start_ms> <t_end_ms> [--channel N] [--minmax-bins K] [--format csv|jsonl] [--no-header] [--parallel] [-o <out>]
   sub-seriespack info <in.ssp> [--blocks]
-  sub-seriespack verify <in.ssp|in.csv|in.jsonl> [--format csv|jsonl] [--block-samples N]
+  sub-seriespack verify <in.ssp|in.csv|in.jsonl> [--format csv|jsonl] [--block-samples N] [--parallel]
   sub-seriespack measure [in.csv|in.jsonl|in.ssp...] [--suite] [--samples N] [--block-samples N] [--rounds R] [--no-zstd] [--check-gates]",
         ver = env!("CARGO_PKG_VERSION")
     );
@@ -112,6 +112,7 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
     let mut fmt: Option<TableFormat> = None;
     let mut block_samples: u32 = DEFAULT_BLOCK_SAMPLES;
     let mut use_f32 = false;
+    let mut parallel = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -129,6 +130,7 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
                     .map_err(|_| format!("invalid --block-samples '{v}'"))?;
             }
             "--f32" => use_f32 = true,
+            "--parallel" => parallel = true,
             flag if flag.starts_with('-') && flag != "-" => {
                 return Err(format!("unknown pack flag '{flag}'"));
             }
@@ -152,7 +154,12 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
         pack_f32(&table.timestamps_ms, &slices, block_samples).map_err(|e| e.to_string())?
     } else {
         let slices: Vec<&[f64]> = table.channels.iter().map(Vec::as_slice).collect();
-        pack_f64(&table.timestamps_ms, &slices, block_samples).map_err(|e| e.to_string())?
+        if parallel {
+            pack_f64_parallel(&table.timestamps_ms, &slices, block_samples)
+                .map_err(|e| e.to_string())?
+        } else {
+            pack_f64(&table.timestamps_ms, &slices, block_samples).map_err(|e| e.to_string())?
+        }
     };
 
     fs::write(&positional[1], &packed).map_err(|e| format!("write '{}': {e}", positional[1]))?;
@@ -163,6 +170,7 @@ fn cmd_unpack(args: &[String]) -> Result<(), String> {
     let mut positional: Vec<String> = Vec::new();
     let mut fmt: Option<TableFormat> = None;
     let mut with_header = true;
+    let mut parallel = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -173,6 +181,7 @@ fn cmd_unpack(args: &[String]) -> Result<(), String> {
                 fmt = Some(TableFormat::from_name(v)?);
             }
             "--no-header" => with_header = false,
+            "--parallel" => parallel = true,
             flag if flag.starts_with('-') && flag != "-" => {
                 return Err(format!("unknown unpack flag '{flag}'"));
             }
@@ -187,14 +196,22 @@ fn cmd_unpack(args: &[String]) -> Result<(), String> {
 
     let bytes = fs::read(&positional[0]).map_err(|e| format!("read '{}': {e}", positional[0]))?;
     let archive = SspArchive::open(&bytes).map_err(|e| e.to_string())?;
-    let (timestamps, channels) = decode_all_as_f64(&archive)?;
+    let (timestamps, channels) = decode_all_as_f64(&archive, parallel)?;
     write_output_table(&positional[1], &timestamps, &channels, fmt, with_header)
 }
 
-fn decode_all_as_f64(archive: &SspArchive<'_>) -> Result<(Vec<i64>, Vec<Vec<f64>>), String> {
+fn decode_all_as_f64(
+    archive: &SspArchive<'_>,
+    parallel: bool,
+) -> Result<(Vec<i64>, Vec<Vec<f64>>), String> {
     match archive.header().value_type {
         ValueType::F64 => {
-            let d = archive.decode_all_f64().map_err(|e| e.to_string())?;
+            let d = if parallel {
+                archive.decode_all_f64_parallel()
+            } else {
+                archive.decode_all_f64()
+            }
+            .map_err(|e| e.to_string())?;
             Ok((d.timestamps, d.channels))
         }
         ValueType::F32 => {
@@ -215,6 +232,7 @@ fn cmd_query(args: &[String]) -> Result<(), String> {
     let mut minmax_bins: Option<u32> = None;
     let mut fmt: Option<TableFormat> = None;
     let mut with_header = true;
+    let mut parallel = false;
     let mut out_path = "-".to_string();
 
     let mut i = 0;
@@ -239,6 +257,7 @@ fn cmd_query(args: &[String]) -> Result<(), String> {
                 fmt = Some(TableFormat::from_name(v)?);
             }
             "--no-header" => with_header = false,
+            "--parallel" => parallel = true,
             "-o" | "--output" => {
                 i += 1;
                 let v = args.get(i).ok_or("-o/--output requires an argument")?;
@@ -283,9 +302,12 @@ fn cmd_query(args: &[String]) -> Result<(), String> {
     } else {
         let (ts, channels) = match archive.header().value_type {
             ValueType::F64 => {
-                let d = archive
-                    .decode_range_f64(t_start_ms, t_end_ms)
-                    .map_err(|e| e.to_string())?;
+                let d = if parallel {
+                    archive.decode_range_f64_parallel(t_start_ms, t_end_ms)
+                } else {
+                    archive.decode_range_f64(t_start_ms, t_end_ms)
+                }
+                .map_err(|e| e.to_string())?;
                 (d.timestamps, d.channels)
             }
             ValueType::F32 => {
@@ -464,6 +486,7 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     let mut path: Option<String> = None;
     let mut fmt: Option<TableFormat> = None;
     let mut block_samples: u32 = DEFAULT_BLOCK_SAMPLES;
+    let mut parallel = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -480,6 +503,7 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|_| format!("invalid --block-samples '{v}'"))?;
             }
+            "--parallel" => parallel = true,
             flag if flag.starts_with('-') => return Err(format!("unknown verify flag '{flag}'")),
             pos => {
                 if path.is_some() {
@@ -495,22 +519,31 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     let bytes = fs::read(&path).map_err(|e| format!("read '{path}': {e}"))?;
 
     if bytes.len() >= 4 && bytes[0..4] == SSP1_MAGIC {
-        verify_ssp_bytes(&path, &bytes)
+        verify_ssp_bytes(&path, &bytes, parallel)
     } else {
         let table = read_input_table(&path, fmt)?;
         let slices: Vec<&[f64]> = table.channels.iter().map(Vec::as_slice).collect();
-        let packed =
-            pack_f64(&table.timestamps_ms, &slices, block_samples).map_err(|e| e.to_string())?;
+        let packed = if parallel {
+            pack_f64_parallel(&table.timestamps_ms, &slices, block_samples)
+        } else {
+            pack_f64(&table.timestamps_ms, &slices, block_samples)
+        }
+        .map_err(|e| e.to_string())?;
         let archive = SspArchive::open(&packed).map_err(|e| e.to_string())?;
         archive.verify().map_err(|e| e.to_string())?;
-        let decoded = archive.decode_all_f64().map_err(|e| e.to_string())?;
+        let decoded = if parallel {
+            archive.decode_all_f64_parallel()
+        } else {
+            archive.decode_all_f64()
+        }
+        .map_err(|e| e.to_string())?;
         assert_series_bit_exact(
             &table.timestamps_ms,
             &table.channels,
             &decoded.timestamps,
             &decoded.channels,
         )?;
-        verify_range_slice(&archive, &decoded.timestamps, &decoded.channels)?;
+        verify_range_slice(&archive, &decoded.timestamps, &decoded.channels, parallel)?;
         println!(
             "verify path {path} mode tabular_roundtrip samples {} channels {} blocks {} packed_bytes {} crc_ok true bit_exact true range_ok true",
             table.timestamps_ms.len(),
@@ -522,7 +555,7 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     }
 }
 
-fn verify_ssp_bytes(path: &str, bytes: &[u8]) -> Result<(), String> {
+fn verify_ssp_bytes(path: &str, bytes: &[u8], parallel: bool) -> Result<(), String> {
     let archive = SspArchive::open(bytes).map_err(|e| e.to_string())?;
     archive.verify().map_err(|e| e.to_string())?;
     let hdr = archive.header();
@@ -534,20 +567,34 @@ fn verify_ssp_bytes(path: &str, bytes: &[u8]) -> Result<(), String> {
 
     match hdr.value_type {
         ValueType::F64 => {
-            let decoded = archive.decode_all_f64().map_err(|e| e.to_string())?;
+            let decoded = if parallel {
+                archive.decode_all_f64_parallel()
+            } else {
+                archive.decode_all_f64()
+            }
+            .map_err(|e| e.to_string())?;
             let slices: Vec<&[f64]> = decoded.channels.iter().map(Vec::as_slice).collect();
-            let repacked = pack_f64(&decoded.timestamps, &slices, block_samples)
-                .map_err(|e| e.to_string())?;
+            let repacked = if parallel {
+                pack_f64_parallel(&decoded.timestamps, &slices, block_samples)
+            } else {
+                pack_f64(&decoded.timestamps, &slices, block_samples)
+            }
+            .map_err(|e| e.to_string())?;
             let rearch = SspArchive::open(&repacked).map_err(|e| e.to_string())?;
             rearch.verify().map_err(|e| e.to_string())?;
-            let redecoded = rearch.decode_all_f64().map_err(|e| e.to_string())?;
+            let redecoded = if parallel {
+                rearch.decode_all_f64_parallel()
+            } else {
+                rearch.decode_all_f64()
+            }
+            .map_err(|e| e.to_string())?;
             assert_series_bit_exact(
                 &decoded.timestamps,
                 &decoded.channels,
                 &redecoded.timestamps,
                 &redecoded.channels,
             )?;
-            verify_range_slice(&archive, &decoded.timestamps, &decoded.channels)?;
+            verify_range_slice(&archive, &decoded.timestamps, &decoded.channels, parallel)?;
         }
         ValueType::F32 => {
             let decoded = archive.decode_all_f32().map_err(|e| e.to_string())?;
@@ -647,6 +694,7 @@ fn verify_range_slice(
     archive: &SspArchive<'_>,
     all_ts: &[i64],
     all_ch: &[Vec<f64>],
+    parallel: bool,
 ) -> Result<(), String> {
     if all_ts.is_empty() {
         return Ok(());
@@ -655,9 +703,12 @@ fn verify_range_slice(
     let hi = (all_ts.len() * 3) / 4;
     let t_start = all_ts[lo].min(all_ts[hi]);
     let t_end = all_ts[lo].max(all_ts[hi]);
-    let range = archive
-        .decode_range_f64(t_start, t_end)
-        .map_err(|e| e.to_string())?;
+    let range = if parallel {
+        archive.decode_range_f64_parallel(t_start, t_end)
+    } else {
+        archive.decode_range_f64(t_start, t_end)
+    }
+    .map_err(|e| e.to_string())?;
 
     let mut expected_ts = Vec::new();
     let mut expected_ch: Vec<Vec<f64>> = (0..all_ch.len()).map(|_| Vec::new()).collect();
@@ -1029,7 +1080,7 @@ fn measure_file(
     let (timestamps, channels, packed) = if raw_bytes.len() >= 4 && raw_bytes[0..4] == SSP1_MAGIC {
         let arch = SspArchive::open(&raw_bytes).map_err(|e| e.to_string())?;
         arch.verify().map_err(|e| e.to_string())?;
-        let (ts, ch) = decode_all_as_f64(&arch)?;
+        let (ts, ch) = decode_all_as_f64(&arch, false)?;
         (ts, ch, raw_bytes)
     } else {
         let tbl = read_input_table(path, None)?;
@@ -1369,5 +1420,82 @@ mod tests {
             "--no-zstd".into(),
         ])
         .unwrap();
+    }
+
+    #[test]
+    fn cli_parallel_pack_unpack_query_verify_matches_serial_bit_for_bit() {
+        let trace = generate_synthetic_trace(512);
+        let csv_in = TempFileGuard(unique_temp_path("par-in", "csv"));
+        let ssp_serial = TempFileGuard(unique_temp_path("par-ser", "ssp"));
+        let ssp_par = TempFileGuard(unique_temp_path("par-par", "ssp"));
+        let csv_par = TempFileGuard(unique_temp_path("par-out", "csv"));
+        let q_par = TempFileGuard(unique_temp_path("par-q", "csv"));
+
+        write_output_table(
+            csv_in.0.to_str().unwrap(),
+            &trace.exact_timestamps_ms,
+            &trace.channels,
+            Some(TableFormat::Csv),
+            true,
+        )
+        .unwrap();
+
+        cmd_pack(&[
+            csv_in.0.to_str().unwrap().into(),
+            ssp_serial.0.to_str().unwrap().into(),
+            "--block-samples".into(),
+            "64".into(),
+        ])
+        .unwrap();
+        cmd_pack(&[
+            csv_in.0.to_str().unwrap().into(),
+            ssp_par.0.to_str().unwrap().into(),
+            "--block-samples".into(),
+            "64".into(),
+            "--parallel".into(),
+        ])
+        .unwrap();
+
+        assert_eq!(
+            fs::read(&ssp_serial.0).unwrap(),
+            fs::read(&ssp_par.0).unwrap(),
+            "pack --parallel must be byte-for-byte identical to serial pack"
+        );
+
+        cmd_verify(&[ssp_par.0.to_str().unwrap().into(), "--parallel".into()]).unwrap();
+        cmd_unpack(&[
+            ssp_par.0.to_str().unwrap().into(),
+            csv_par.0.to_str().unwrap().into(),
+            "--parallel".into(),
+        ])
+        .unwrap();
+        let unpacked =
+            read_input_table(csv_par.0.to_str().unwrap(), Some(TableFormat::Csv)).unwrap();
+        assert_series_bit_exact(
+            &trace.exact_timestamps_ms,
+            &trace.channels,
+            &unpacked.timestamps_ms,
+            &unpacked.channels,
+        )
+        .unwrap();
+
+        let t0 = trace.exact_timestamps_ms[70];
+        let t1 = trace.exact_timestamps_ms[410];
+        cmd_query(&[
+            ssp_par.0.to_str().unwrap().into(),
+            t0.to_string(),
+            t1.to_string(),
+            "--parallel".into(),
+            "-o".into(),
+            q_par.0.to_str().unwrap().into(),
+        ])
+        .unwrap();
+        let queried = read_input_table(q_par.0.to_str().unwrap(), Some(TableFormat::Csv)).unwrap();
+        assert_eq!(queried.timestamps_ms.len(), 341);
+        for c in 0..4 {
+            for (k, &v) in queried.channels[c].iter().enumerate() {
+                assert_eq!(v.to_bits(), trace.channels[c][70 + k].to_bits());
+            }
+        }
     }
 }
