@@ -1071,14 +1071,13 @@ fn parse_f64_channel_descs_into(
 }
 
 /// Decodes parsed `f64` channel descriptors into exact-length slices (`dsts[c].len() == n`),
-/// dispatching 4-channel DeXOR groups to vertical lockstep AVX2+FMA when `feature = "simd"`.
+/// dispatching each channel to whole-block AVX2+FMA DeXOR or Gorilla Binary-XOR.
 fn decode_f64_channels_from_descs(
     block_bytes: &[u8],
     n: usize,
     descs: &[ParsedChF64],
     dsts: &mut [&mut [f64]],
 ) -> Result<(), SeriesError> {
-    let ch_count = descs.len();
     if n == 1 {
         for (d, ch_dst) in descs.iter().zip(dsts.iter_mut()) {
             if d.bit_len != 0 {
@@ -1091,56 +1090,15 @@ fn decode_f64_channels_from_descs(
         return Ok(());
     }
 
-    let mut c = 0usize;
-    while c < ch_count {
-        #[cfg(feature = "simd")]
-        if c + 4 <= ch_count
-            && n >= 8
-            && descs[c].codec_id == CODEC_DEXOR
-            && descs[c + 1].codec_id == CODEC_DEXOR
-            && descs[c + 2].codec_id == CODEC_DEXOR
-            && descs[c + 3].codec_id == CODEC_DEXOR
-        {
-            let d0 = descs[c];
-            let d1 = descs[c + 1];
-            let d2 = descs[c + 2];
-            let d3 = descs[c + 3];
-            let mut r0 = SliceBitReader::with_bit_len(&block_bytes[d0.start..d0.end], d0.bit_len as u64)?;
-            let mut r1 = SliceBitReader::with_bit_len(&block_bytes[d1.start..d1.end], d1.bit_len as u64)?;
-            let mut r2 = SliceBitReader::with_bit_len(&block_bytes[d2.start..d2.end], d2.bit_len as u64)?;
-            let mut r3 = SliceBitReader::with_bit_len(&block_bytes[d3.start..d3.end], d3.bit_len as u64)?;
-            let [s0, s1, s2, s3] = &mut dsts[c..c + 4] else {
-                unreachable!()
-            };
-            if let Some(res) = crate::simd::try_decode_f64_4ch_simd(
-                [d0.first_bits, d1.first_bits, d2.first_bits, d3.first_bits],
-                [&mut r0, &mut r1, &mut r2, &mut r3],
-                [*s0, *s1, *s2, *s3],
-            ) {
-                res?;
-                if r0.bits_remaining() != 0
-                    || r1.bits_remaining() != 0
-                    || r2.bits_remaining() != 0
-                    || r3.bits_remaining() != 0
-                {
-                    return Err(SeriesError::CorruptedStream(
-                        "trailing bits in F64 channel payload",
-                    ));
-                }
-                c += 4;
-                continue;
-            }
-        }
-
-        let d = descs[c];
+    for (d, ch_dst) in descs.iter().zip(dsts.iter_mut()) {
         let mut reader =
             SliceBitReader::with_bit_len(&block_bytes[d.start..d.end], d.bit_len as u64)?;
         match d.codec_id {
             CODEC_DEXOR => {
-                DeXorValueStateF64::decode_block_into_slice(d.first_bits, &mut reader, dsts[c])?;
+                DeXorValueStateF64::decode_block_into_slice(d.first_bits, &mut reader, ch_dst)?;
             }
             CODEC_BINARY_XOR => {
-                decode_binary_xor_f64_into_slice(d.first_bits, &mut reader, dsts[c])?;
+                decode_binary_xor_f64_into_slice(d.first_bits, &mut reader, ch_dst)?;
             }
             _ => {
                 return Err(SeriesError::CorruptedStream("unknown F64 channel codec_id"));
@@ -1151,7 +1109,6 @@ fn decode_f64_channels_from_descs(
                 "trailing bits in F64 channel payload",
             ));
         }
-        c += 1;
     }
     Ok(())
 }

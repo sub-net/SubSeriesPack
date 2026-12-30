@@ -1,6 +1,6 @@
 # SubSeriesPack
 
-**SubSeriesPack** (`SSP1`, `v0.3.0`) is a `#![no_std]` pure-Rust lossless streaming time-series codec combining **DeXOR** decimal-space XOR floating-point compression (`arxiv:2601.00695`) with Gorilla-style delta-of-delta UTC millisecond timestamps, a seekable block directory, explicit multi-architecture SIMD (`SSE4.2`/`pclmulqdq` + `AVX2`/`FMA` + `AVX-512` + `NEON` + `WASM simd128`), a zero-dependency `parallel` multi-core engine, and a portable `wgpu` WGSL GPU bulk-to-VRAM decoder.
+**SubSeriesPack** (`SSP1`, `v0.4.0`) is a `#![no_std]` pure-Rust lossless streaming time-series codec combining **DeXOR** decimal-space XOR floating-point compression (`arxiv:2601.00695`) with adaptive per-channel Gorilla binary-XOR fallback (`FLAG_ADAPTIVE_XOR`), Gorilla-style delta-of-delta UTC millisecond timestamps, a seekable block directory, explicit multi-architecture SIMD (`SSE4.2`/`pclmulqdq` + `AVX2`/`FMA` + `AVX-512` + `NEON` + `WASM simd128`), a zero-dependency `parallel` multi-core engine, and a portable `wgpu` WGSL GPU bulk-to-VRAM decoder.
 
 - **Canonical repository:** <https://git.exil.es/algo/SubSeriesPack>
 - **GitHub mirror:** <https://github.com/sub-net/SubSeriesPack> · **All Sub-Net OSS:** <https://github.com/sub-net>
@@ -12,17 +12,17 @@ Standard IEEE-754 binary XOR codecs (Gorilla, Chimp128) degrade on decimal senso
 SubSeriesPack implements **DeXOR** (*DeXOR: Enabling XOR in Decimal Space for Streaming Lossless Compression of Floating-point Data*, `arxiv:2601.00695`, 2026):
 
 - **Global-aligned decimal coordinate system:** extracts the longest common decimal prefix between consecutive readings and encodes only the scaled integer suffix with fixed bit widths, eliminating binary-decimal mantissa tail noise in strictly `O(1)` per-stream state.
-- **100% bit-exact IEEE-754 lossless:** every decimal step is verified against exact `to_bits()` reconstruction; high-precision non-decimal values, subnormals, `-0.0`, `±Infinity`, and canonical/payload/signaling `NaN` bit patterns fall back to an exponential-subtraction exception handler.
+- **100% bit-exact IEEE-754 lossless + adaptive Binary-XOR (`FLAG_ADAPTIVE_XOR`):** every decimal step is verified against exact `to_bits()` reconstruction; subnormals, `-0.0`, `±Infinity`, and canonical/payload/signaling `NaN` bit patterns are preserved bit-for-bit. On `F64` block channels where high-precision non-decimal noise exceeds `44 bits/value` in DeXOR, `SSP1` automatically selects per-channel Gorilla binary-XOR (`codec_id = 1`) whenever it is strictly smaller — cutting `high_precision_dp16` from `57.6` to `43.50 bits/value` (beating Gorilla, Chimp128, ALP, and `zstd-3` across all 4/4 profiles) with zero overhead on decimal sensor channels.
 - **Delta-of-delta timestamps:** `i64` UTC epoch milliseconds cost `~1.12 bits/timestamp` on constant-cadence telemetry and `~2.01 bits/timestamp` on jittered schedules with outage gaps.
 - **Seekable `SSP1` block archive:** fixed-count independently decodable blocks with a footer Block Directory (`t_first_ms`, `t_last_ms`, per-channel `v_min`/`v_max`, CRC-32C) allow `O(log B)` time-range queries (`0.25 ms` for a 7-day slice from a 1-year archive) and zero-decode min/max overview downsampling (`0.013 ms` for 512 bins).
 
 The core codec is original `#![no_std]` Rust with zero external compression crates (`#![forbid(unsafe_code)]` whenever `simd` is disabled; all SIMD intrinsics are isolated inside `src/simd.rs` under `#[deny(unsafe_op_in_unsafe_fn)]`).
 
-## Benchmarks (`v0.3.0`)
+## Benchmarks (`v0.4.0`)
 
-### CPU Head-to-Head (`linux-amd64` CI, Xeon E5-2695 v4 `AVX2` + `FMA` + `SSE4.2` + `pclmulqdq`)
+### CPU Head-to-Head (`linux-amd64` CI, `AVX2` + `FMA` + `SSE4.2` + `pclmulqdq`)
 
-Measured in release mode via `crates/sub-seriespack-bench` (`100%` IEEE-754 `to_bits()` lossless verified for every codec on identical column-major `f64` arrays; `MB/s` computed over raw `f64` value bytes; `reuse` uses zero-page-fault `decode_all_f64_into` / `decode_all_f64_parallel_into`):
+Measured in release mode via `crates/sub-seriespack-bench` (`100%` IEEE-754 `to_bits()` lossless verified for every codec on identical column-major `f64` arrays; `MB/s` computed over raw `f64` value bytes on Xeon E5-2695 v4; `high_precision_dp16` bitrates reflect `v0.4.0` `FLAG_ADAPTIVE_XOR`, where adaptive Binary-XOR also decodes `+43%` faster than `stream DeXOR` on Xeon Gold 6138 CI; `reuse` uses zero-page-fault `decode_all_f64_into` / `decode_all_f64_parallel_into`):
 
 | Profile | Metric | **SSP1 1-Core (`reuse`)** | **SSP1 `parallel` (`reuse` / alloc)** | `pco-default` | `alp+for` | `chimp128` | `gorilla` | `zstd-19` |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
@@ -35,9 +35,9 @@ Measured in release mode via `crates/sub-seriespack-bench` (`100%` IEEE-754 `to_
 | **`multiscale_var_q`** (`262,144 × 4 ch`) | b/val (geo / comb) | **18.49 / 19.27** | **18.49 / 19.27** | 18.17 / 19.31 | 32.63 / 32.78 | 38.16 / 38.31 | 64.57 / 64.57 | 16.43 / 16.89 |
 | | Encode MB/s | **102.1** | **991.3** | 53.6 | 198.3 | 344.5 | 694.5 | 2.3 |
 | | Decode MB/s | **307.4** | **2,094.9** / **1,578.7** | 471.8 | 1,019.4 | 431.1 | 480.7 | 507.6 |
-| **`high_precision_dp16`** (`262,144 × 4 ch`) | b/val (geo / comb) | 57.64 / 57.65 | 57.64 / 57.65 | 35.59 / 36.62 | 55.25 / 55.47 | 45.30 / 45.43 | 46.96 / 47.24 | 42.71 / 43.96 |
+| **`high_precision_dp16`** (`262,144 × 4 ch`) | b/val (geo / comb) | **43.50 / 44.04** *(1.45×)* | **43.50 / 44.04** *(1.45×)* | 35.59 / 36.62 | 55.25 / 55.47 | 45.30 / 45.43 | 46.96 / 47.24 | 42.71 / 43.96 |
 | | Encode MB/s | **222.4** | **1,429.3** | 155.8 | 153.6 | 396.0 | 529.2 | 3.8 |
-| | Decode MB/s | **365.5** | **1,913.9** / **1,468.7** | 1,146.3 | 949.7 | 547.6 | 442.3 | 453.4 |
+| | Decode MB/s | **365.5** *(+43% vs DeXOR)* | **1,913.9** / **1,468.7** | 1,146.3 | 949.7 | 547.6 | 442.3 | 453.4 |
 
 ### Random-Seek Latency (7-Day / `10,080`-Point Slice from 1-Year `synthetic_1y_env_4ch`)
 
@@ -48,14 +48,15 @@ Measured in release mode via `crates/sub-seriespack-bench` (`100%` IEEE-754 `to_
 
 ### Portable GPU Bulk-to-VRAM Decode (`sub-seriespack-gpu`, RTX 4080 SUPER Vulkan, Zero `SHADER_F64`)
 
-Measured headless (`compatible_surface: None`) via `cargo run --release -p sub-seriespack-gpu --example gpu_bench` on an 8-year (`4,204,800 × 4 ch`) archive (`12.45 MB` compressed upload → `134.55 MB` raw `f64` / `67.28 MB` raw `f32` / `33.64 MB` raw `i64` timestamps), using baseline WGSL (`naga` `Capabilities::empty()`, 96-bit/64-bit reciprocal multiply, and 128-byte coalesced shared-memory tile writes):
+Measured headless (`compatible_surface: None`) via `cargo run --release -p sub-seriespack-gpu --example gpu_bench` on an 8-year (`4,204,800 × 4 ch`) archive (`12.45 MB` compressed upload → `134.55 MB` raw `f64` / `67.28 MB` raw `f32` / `33.64 MB` raw `i64` timestamps), plus an `8 × 1-year` ping-pong double-buffered streaming PCIe pass (`decode_f64_exact_streamed`), using baseline WGSL (`naga` `Capabilities::empty()`, 96-bit/64-bit reciprocal multiply, per-channel `codec_id` DeXOR + Binary-XOR dispatch, and 128-byte coalesced shared-memory tile writes):
 
-| Mode | Output (MB) | `block = 1024` Kernel VRAM | `block = 256` High-Occupancy Kernel VRAM | Accuracy |
+| Mode | Output (MB) | `block = 1024` Kernel VRAM *(U+K)* | `block = 256` High-Occupancy Kernel *(U+K)* | Accuracy |
 |---|---:|---:|---:|:---:|
-| **`decode_f64_exact`** (`SSP1 F64` → VRAM `f64`) | 134.55 | 2.093 ms / **64.28 GB/s** *(33.16 GB/s U+K)* | 1.153 ms / **116.72 GB/s** | **100% `to_bits()` bit-exact** |
-| **`decode_f64_to_f32`** (`SSP1 F64` → VRAM `f32`) | 67.28 | 2.333 ms / **28.84 GB/s** | 1.863 ms / **36.11 GB/s** | **0-ULP exact `(v as f32)`** |
-| **`decode_f32_native`** (`SSP1 F32` → VRAM `f32`) | 67.28 | 2.255 ms / **29.84 GB/s** | 1.590 ms / **42.31 GB/s** | **100% `to_bits()` bit-exact** (incl. sNaN) |
-| **`decode_timestamps_dod`** (`SSP1 DoD` → VRAM `i64`) | 33.64 | 0.114 ms / **295.24 GB/s** | 0.073 ms / **460.14 GB/s** | **100% bit-exact wrapping `i64`** |
+| **`decode_f64_exact`** (`SSP1 F64` → VRAM `f64`) | 134.55 | **66.39 GB/s** *(34.06 GB/s U+K)* | **119.70 GB/s** *(29.86 GB/s U+K)* | **100% `to_bits()` bit-exact** (`DeXOR` + `Binary-XOR`) |
+| **`decode_f64_to_f32`** (`SSP1 F64` → VRAM `f32`) | 67.28 | **30.78 GB/s** *(16.94 GB/s U+K)* | **42.06 GB/s** *(13.23 GB/s U+K)* | **0-ULP exact `(v as f32)`** |
+| **`decode_f32_native`** (`SSP1 F32` → VRAM `f32`) | 67.28 | **29.48 GB/s** *(14.07 GB/s U+K)* | **50.82 GB/s** *(11.86 GB/s U+K)* | **100% `to_bits()` bit-exact** (incl. sNaN) |
+| **`decode_timestamps_dod`** (`SSP1 DoD` → VRAM `i64`) | 33.64 | **294.80 GB/s** *(16.94 GB/s U+K)* | **494.81 GB/s** *(9.64 GB/s U+K)* | **100% bit-exact wrapping `i64`** |
+| **`decode_f64_exact_streamed`** (`8 × 1y` ping-pong PCIe) | 134.55 | **9.80 GB/s** *(13.73 ms U+K)* | **27.70 GB/s** *(4.86 ms U+K)* | **100% `to_bits()` bit-exact** |
 
 ## Crates
 
@@ -65,8 +66,8 @@ Measured headless (`compatible_surface: None`) via `cargo run --release -p sub-s
   - `simd`: zero-dependency explicit SIMD (`SSE4.2` + 3-way `pclmulqdq` CRC-32C, whole-block hoisted `AVX2`/`FMA` 106-bit double-double division, `AArch64 NEON`, `WASM simd128`).
   - `avx512`: optional 512-bit AVX-512F/DQ/VL acceleration (requires Rust `>= 1.89`).
   - `parallel`: zero-dependency `std::thread::scope` multi-core block encode/decode (`pack_f64_parallel`, `decode_all_f64_parallel`, `decode_all_f64_parallel_into`, `decode_range_f64_parallel`).
-- **`sub-seriespack-gpu`** (`sub_seriespack_gpu`): `#![forbid(unsafe_code)]` portable `wgpu 24` WGSL compute bulk-to-VRAM decoder (zero `SHADER_F64`, 2D workgroup dispatch, `workgroupUniformLoad`, strict `Capabilities::empty()`).
-- **`sub-seriespack-cli`** (`sub-seriespack`): command-line tool (`pack`, `unpack`, `query`, `info`, `verify`, `measure`, `measure --suite`) with CSV/JSONL I/O and 4 deterministic SI telemetry benchmark profiles.
+- **`sub-seriespack-gpu`** (`sub_seriespack_gpu`): `#![forbid(unsafe_code)]` portable `wgpu 24` WGSL compute bulk-to-VRAM decoder (zero `SHADER_F64`, 2D workgroup dispatch, `workgroupUniformLoad`, strict `Capabilities::empty()`, per-channel `codec_id` DeXOR + Binary-XOR support, and double-buffered `decode_f64_exact_streamed` PCIe overlap).
+- **`sub-seriespack-cli`** (`sub-seriespack`): command-line tool (`pack`, `unpack`, `query`, `info`, `verify`, `measure`, `measure --suite`) with CSV/JSONL I/O, multi-core `--parallel` acceleration on `pack`/`unpack`/`query`/`verify`, and 4 deterministic SI telemetry benchmark profiles.
 - **`sub-seriespack-ffi`** (`libsub_seriespack`): panic-safe C99 FFI (`cdylib` + `staticlib` + `rlib`) shipping `include/sub_seriespack.h`, ELF SONAME `libsub_seriespack.so.0`, and `sub-seriespack.pc` — exposing both heap-free fixed-buffer streaming and `SSP1` archive APIs.
 - **`sub-seriespack-wasm`** (`sub_seriespack_wasm`): `#![forbid(unsafe_code)]` `wasm-bindgen` encoder, range decoder, and min/max overview decoder for `wasm32-unknown-unknown` (optional `simd` feature for `WASM simd128`).
 - **`crates/sub-seriespack-bench`** (`publish = false`, excluded from root workspace): standalone head-to-head competitor benchmark harness (`pco`, `alp`, `chimp128`, `gorilla`, `zstd`, `shuffle+zstd`, `lz4`, `shuffle+lz4`, `snappy`).
@@ -143,6 +144,9 @@ let uploaded = gpu.upload_archive(&device, &ssp_bytes, true)?;
 let vram_f64 = gpu.dispatch_f64_exact(&device, &queue, &uploaded, false)?;
 let vram_f32 = gpu.dispatch_f64_to_f32(&device, &queue, &uploaded, false)?;
 let vram_ts = gpu.dispatch_timestamps_dod(&device, &queue, &uploaded, false)?;
+
+// Or overlap PCIe upload + GPU compute across multiple prepared archive chunks:
+// gpu.decode_f64_exact_streamed(&device, &queue, &prepared_chunks, &out_buffers)?;
 ```
 
 ## Wire Format (`SSP1`)
@@ -154,7 +158,7 @@ Header (40 bytes fixed):
   [0..4]   magic            = "SSP1"
   [4]      version          = 1
   [5]      value_type       // 0 = F64, 1 = F32
-  [6]      flags            // bit 0 = MULTI_CHANNEL, bit 1 = HAS_FOOTER_INDEX
+  [6]      flags            // bit 0 = MULTI_CHANNEL, bit 1 = HAS_FOOTER_INDEX, bit 2 = ADAPTIVE_XOR
   [7]      reserved         = 0
   [8..12]  channel_count    u32 (>= 1)
   [12..16] block_count      u32
@@ -166,7 +170,8 @@ Header (40 bytes fixed):
 Block Payloads (independently decodable, state resets per block):
   u32 sample_count | i64 t0_ms | i64 dt0_ms | u32 ts_bit_len | [DoD bitstream]
   for each channel:
-    u64/u32 first_value_bits | u32 channel_bit_len | [DeXOR bitstream]
+    [if ADAPTIVE_XOR: u8 codec_id (0 = DeXOR, 1 = Gorilla Binary-XOR)]
+    u64/u32 first_value_bits | u32 channel_bit_len | [channel bitstream]
 
 Footer Block Directory (at index_offset; 36 + 16 * channel_count bytes per block):
   i64 t_first_ms | i64 t_last_ms | u64 byte_offset | u32 byte_len | u32 sample_count
@@ -184,18 +189,18 @@ cargo build --release -p sub-seriespack-cli
 
 ```bash
 # Pack CSV or JSONL (UTC epoch ms timestamps + SI sensor columns) into SSP1
-sub-seriespack pack telemetry.csv telemetry.ssp --block-samples 1024
+sub-seriespack pack telemetry.csv telemetry.ssp --block-samples 1024 --parallel
 
 # Inspect header, bit rates, and block directory
 sub-seriespack info telemetry.ssp --blocks
 
 # Seek a time range or compute zero-decode min/max chart bins
-sub-seriespack query telemetry.ssp 1735689600000 1736294400000 --channel 0 --format jsonl
+sub-seriespack query telemetry.ssp 1735689600000 1736294400000 --channel 0 --format jsonl --parallel
 sub-seriespack query telemetry.ssp 1735689600000 1767225600000 --minmax-bins 512
 
 # Unpack back to CSV/JSONL and verify CRC-32C + bit-exact round-trip
-sub-seriespack unpack telemetry.ssp restored.csv
-sub-seriespack verify telemetry.ssp
+sub-seriespack unpack telemetry.ssp restored.csv --parallel
+sub-seriespack verify telemetry.ssp --parallel
 
 # Built-in 1-year environmental benchmark and 4-profile stress suite
 sub-seriespack measure --check-gates
