@@ -16,6 +16,7 @@ default = ["alloc"]
 alloc = []
 std = []
 simd = []
+# Opt-in AVX-512 kernels require Rust >= 1.89 (default + `simd` support MSRV 1.87).
 avx512 = ["simd"]
 parallel = ["alloc", "std"]
 

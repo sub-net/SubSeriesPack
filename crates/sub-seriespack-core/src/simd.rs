@@ -61,7 +61,7 @@ pub const fn fits_magic_bias_i64(v: i64) -> bool {
 /// every exact integer `|v| < 2^53`.
 #[inline]
 pub fn fma_div_pow10_f64(v: f64, k: usize) -> f64 {
-    if k == 0 {
+    if k == 0 || v == 0.0 {
         return v;
     }
     #[cfg(target_arch = "x86_64")]

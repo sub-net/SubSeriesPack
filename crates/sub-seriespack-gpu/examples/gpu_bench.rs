@@ -81,8 +81,8 @@ fn bench_workload(
 
     let prep_f64 = prepare_archive(&ssp_f64, true).expect("prepare f64");
     let prep_f32 = prepare_archive(&ssp_f32, true).expect("prepare f32");
-    let up_f64 = dec.upload_prepared(device, &prep_f64);
-    let up_f32 = dec.upload_prepared(device, &prep_f32);
+    let up_f64 = dec.upload_prepared(device, &prep_f64).expect("upload f64");
+    let up_f32 = dec.upload_prepared(device, &prep_f32).expect("upload f32");
 
     let out_f64_bytes = up_f64.f64_output_bytes().unwrap();
     let out_f32_bytes = up_f64.f32_output_bytes().unwrap();
@@ -139,7 +139,9 @@ fn bench_workload(
     let rounds = 9;
 
     // 1. decode_f64_exact
-    let buf_f64 = dec.create_output_buffer(device, "bench-f64", out_f64_bytes, true);
+    let buf_f64 = dec
+        .create_output_buffer(device, "bench-f64", out_f64_bytes, true)
+        .unwrap();
     let k_f64_ms = median_ms(warmup, rounds, || {
         let mut enc = device.create_command_encoder(&Default::default());
         dec.encode_f64_exact(device, &mut enc, &up_f64, &buf_f64)
@@ -148,7 +150,7 @@ fn bench_workload(
         device.poll(wgpu::Maintain::Wait);
     });
     let uk_f64_ms = median_ms(warmup, rounds, || {
-        let up = dec.upload_prepared(device, &prep_f64);
+        let up = dec.upload_prepared(device, &prep_f64).unwrap();
         let mut enc = device.create_command_encoder(&Default::default());
         dec.encode_f64_exact(device, &mut enc, &up, &buf_f64)
             .unwrap();
@@ -156,7 +158,7 @@ fn bench_workload(
         device.poll(wgpu::Maintain::Wait);
     });
     let full_f64_ms = median_ms(warmup, rounds, || {
-        let up = dec.upload_prepared(device, &prep_f64);
+        let up = dec.upload_prepared(device, &prep_f64).unwrap();
         let mut enc = device.create_command_encoder(&Default::default());
         dec.encode_f64_exact(device, &mut enc, &up, &buf_f64)
             .unwrap();
@@ -174,7 +176,9 @@ fn bench_workload(
     );
 
     // 2. decode_f64_to_f32 (output is f32 tensor; bandwidth reported on produced VRAM output bytes)
-    let buf_f64_f32 = dec.create_output_buffer(device, "bench-f64-f32", out_f32_bytes, true);
+    let buf_f64_f32 = dec
+        .create_output_buffer(device, "bench-f64-f32", out_f32_bytes, true)
+        .unwrap();
     let k_f64_f32_ms = median_ms(warmup, rounds, || {
         let mut enc = device.create_command_encoder(&Default::default());
         dec.encode_f64_to_f32(device, &mut enc, &up_f64, &buf_f64_f32)
@@ -183,7 +187,7 @@ fn bench_workload(
         device.poll(wgpu::Maintain::Wait);
     });
     let uk_f64_f32_ms = median_ms(warmup, rounds, || {
-        let up = dec.upload_prepared(device, &prep_f64);
+        let up = dec.upload_prepared(device, &prep_f64).unwrap();
         let mut enc = device.create_command_encoder(&Default::default());
         dec.encode_f64_to_f32(device, &mut enc, &up, &buf_f64_f32)
             .unwrap();
@@ -191,7 +195,7 @@ fn bench_workload(
         device.poll(wgpu::Maintain::Wait);
     });
     let full_f64_f32_ms = median_ms(warmup, rounds, || {
-        let up = dec.upload_prepared(device, &prep_f64);
+        let up = dec.upload_prepared(device, &prep_f64).unwrap();
         let mut enc = device.create_command_encoder(&Default::default());
         dec.encode_f64_to_f32(device, &mut enc, &up, &buf_f64_f32)
             .unwrap();
@@ -205,11 +209,13 @@ fn bench_workload(
         k_f64_f32_ms,
         uk_f64_f32_ms,
         full_f64_f32_ms,
-        "<=1 ULP f32",
+        "0-ULP f32",
     );
 
     // 3. decode_f32_native
-    let buf_f32 = dec.create_output_buffer(device, "bench-f32", out_f32_bytes, true);
+    let buf_f32 = dec
+        .create_output_buffer(device, "bench-f32", out_f32_bytes, true)
+        .unwrap();
     let k_f32_ms = median_ms(warmup, rounds, || {
         let mut enc = device.create_command_encoder(&Default::default());
         dec.encode_f32_native(device, &mut enc, &up_f32, &buf_f32)
@@ -218,7 +224,7 @@ fn bench_workload(
         device.poll(wgpu::Maintain::Wait);
     });
     let uk_f32_ms = median_ms(warmup, rounds, || {
-        let up = dec.upload_prepared(device, &prep_f32);
+        let up = dec.upload_prepared(device, &prep_f32).unwrap();
         let mut enc = device.create_command_encoder(&Default::default());
         dec.encode_f32_native(device, &mut enc, &up, &buf_f32)
             .unwrap();
@@ -226,7 +232,7 @@ fn bench_workload(
         device.poll(wgpu::Maintain::Wait);
     });
     let full_f32_ms = median_ms(warmup, rounds, || {
-        let up = dec.upload_prepared(device, &prep_f32);
+        let up = dec.upload_prepared(device, &prep_f32).unwrap();
         let mut enc = device.create_command_encoder(&Default::default());
         dec.encode_f32_native(device, &mut enc, &up, &buf_f32)
             .unwrap();
@@ -244,24 +250,29 @@ fn bench_workload(
     );
 
     // 4. decode_timestamps_dod
-    let buf_ts = dec.create_output_buffer(device, "bench-ts", out_ts_bytes, true);
+    let buf_ts = dec
+        .create_output_buffer(device, "bench-ts", out_ts_bytes, true)
+        .unwrap();
     let k_ts_ms = median_ms(warmup, rounds, || {
         let mut enc = device.create_command_encoder(&Default::default());
-        dec.encode_timestamps_dod(device, &mut enc, &up_f64, &buf_ts);
+        dec.encode_timestamps_dod(device, &mut enc, &up_f64, &buf_ts)
+            .unwrap();
         queue.submit(Some(enc.finish()));
         device.poll(wgpu::Maintain::Wait);
     });
     let uk_ts_ms = median_ms(warmup, rounds, || {
-        let up = dec.upload_prepared(device, &prep_f64);
+        let up = dec.upload_prepared(device, &prep_f64).unwrap();
         let mut enc = device.create_command_encoder(&Default::default());
-        dec.encode_timestamps_dod(device, &mut enc, &up, &buf_ts);
+        dec.encode_timestamps_dod(device, &mut enc, &up, &buf_ts)
+            .unwrap();
         queue.submit(Some(enc.finish()));
         device.poll(wgpu::Maintain::Wait);
     });
     let full_ts_ms = median_ms(warmup, rounds, || {
-        let up = dec.upload_prepared(device, &prep_f64);
+        let up = dec.upload_prepared(device, &prep_f64).unwrap();
         let mut enc = device.create_command_encoder(&Default::default());
-        dec.encode_timestamps_dod(device, &mut enc, &up, &buf_ts);
+        dec.encode_timestamps_dod(device, &mut enc, &up, &buf_ts)
+            .unwrap();
         queue.submit(Some(enc.finish()));
         let _ = readback_bytes(device, queue, &buf_ts, out_ts_bytes).unwrap();
     });

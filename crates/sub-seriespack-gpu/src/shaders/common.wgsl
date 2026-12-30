@@ -325,7 +325,11 @@ fn bswap32(x: u32) -> u32 {
 fn br_refill(c: ptr<function, BitCursor>) {
     if ((*c).acc_bits <= 32u) {
         let wp = (*c).word_pos;
-        let w = bswap32(select(0u, ssp_words[wp], wp < (*c).word_len));
+        var raw: u32 = 0u;
+        if (wp < (*c).word_len) {
+            raw = ssp_words[wp];
+        }
+        let w = bswap32(raw);
         (*c).word_pos = wp + 1u;
         let shift = 32u - (*c).acc_bits;
         let added = u64_shl(vec2<u32>(w, 0u), shift);
@@ -334,12 +338,17 @@ fn br_refill(c: ptr<function, BitCursor>) {
     }
 }
 
-fn br_init(byte_offset: u32) -> BitCursor {
+fn br_init(byte_offset: u32, bit_len: u32) -> BitCursor {
     var c: BitCursor;
-    let wl = arrayLength(&ssp_words);
+    let byte_end = byte_offset + ((bit_len + 7u) >> 3u);
+    let wl = min(arrayLength(&ssp_words), (byte_end + 3u) >> 2u);
     let wi = byte_offset >> 2u;
     let rem = byte_offset & 3u;
-    let w0 = bswap32(select(0u, ssp_words[wi], wi < wl));
+    var raw: u32 = 0u;
+    if (wi < wl) {
+        raw = ssp_words[wi];
+    }
+    let w0 = bswap32(raw);
     c.word_pos = wi + 1u;
     c.word_len = wl;
     c.acc = vec2<u32>(0u, w0 << (rem << 3u));

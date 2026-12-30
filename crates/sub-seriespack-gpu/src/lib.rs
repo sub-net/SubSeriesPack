@@ -104,6 +104,12 @@ pub enum GpuError {
     },
     /// Archive dimensions exceed 32-bit GPU descriptor/buffer limits.
     Overflow,
+    /// Requested buffer size or compute dispatch exceeds the active GPU device's limits.
+    ExceedsDeviceLimit {
+        what: &'static str,
+        requested: u64,
+        limit: u64,
+    },
     /// No compatible headless `wgpu` adapter was found.
     NoAdapter,
     /// Failed to request a `wgpu` logical device.
@@ -120,6 +126,14 @@ impl fmt::Display for GpuError {
                 write!(f, "expected {expected} archive, found {actual:?}")
             }
             Self::Overflow => write!(f, "archive dimensions exceed 32-bit GPU buffer limits"),
+            Self::ExceedsDeviceLimit {
+                what,
+                requested,
+                limit,
+            } => write!(
+                f,
+                "{what} ({requested}) exceeds GPU device limit ({limit})"
+            ),
             Self::NoAdapter => write!(f, "no compatible headless wgpu adapter found"),
             Self::RequestDevice(msg) => write!(f, "failed to request wgpu device: {msg}"),
             Self::BufferMap(msg) => write!(f, "failed to map GPU staging buffer: {msg}"),
@@ -388,37 +402,58 @@ impl SspGpuDecoder {
         }
     }
 
-    /// Upload a [`PreparedArchive`] to GPU VRAM (1× compressed PCIe transfer + compact descriptors).
-    pub fn upload_prepared(&self, device: &wgpu::Device, prep: &PreparedArchive) -> UploadedArchive {
+    /// Upload a [`PreparedArchive`] to GPU VRAM (1× compressed PCIe transfer + compact descriptors),
+    /// validating all storage buffer sizes against `device.limits()`.
+    pub fn upload_prepared(
+        &self,
+        device: &wgpu::Device,
+        prep: &PreparedArchive,
+    ) -> Result<UploadedArchive, GpuError> {
+        check_storage_buffer_limit(
+            device,
+            "compressed SSP1 storage buffer",
+            prep.padded_words.len() as u64,
+        )?;
+        let ch_bytes: &[u8] = if prep.channel_descs.is_empty() {
+            &[0u8; 32]
+        } else {
+            bytemuck::cast_slice(&prep.channel_descs)
+        };
+        check_storage_buffer_limit(
+            device,
+            "channel descriptor storage buffer",
+            ch_bytes.len() as u64,
+        )?;
+        let ts_bytes: &[u8] = if prep.ts_descs.is_empty() {
+            &[0u8; 32]
+        } else {
+            bytemuck::cast_slice(&prep.ts_descs)
+        };
+        check_storage_buffer_limit(
+            device,
+            "timestamp descriptor storage buffer",
+            ts_bytes.len() as u64,
+        )?;
+
         let ssp_words_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("ssp1-compressed-words"),
             contents: &prep.padded_words,
             usage: wgpu::BufferUsages::STORAGE,
         });
 
-        let ch_bytes: &[u8] = if prep.channel_descs.is_empty() {
-            &[0u8; 32]
-        } else {
-            bytemuck::cast_slice(&prep.channel_descs)
-        };
         let channel_descs_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("ssp1-channel-descs"),
             contents: ch_bytes,
             usage: wgpu::BufferUsages::STORAGE,
         });
 
-        let ts_bytes: &[u8] = if prep.ts_descs.is_empty() {
-            &[0u8; 32]
-        } else {
-            bytemuck::cast_slice(&prep.ts_descs)
-        };
         let ts_descs_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("ssp1-ts-descs"),
             contents: ts_bytes,
             usage: wgpu::BufferUsages::STORAGE,
         });
 
-        UploadedArchive {
+        Ok(UploadedArchive {
             ssp_words_buf,
             channel_descs_buf,
             ts_descs_buf,
@@ -428,7 +463,7 @@ impl SspGpuDecoder {
             channel_desc_count: prep.channel_descs.len() as u32,
             ts_desc_count: prep.ts_descs.len() as u32,
             compressed_bytes: prep.compressed_bytes,
-        }
+        })
     }
 
     /// Parse and upload an `SSP1` archive directly to GPU VRAM.
@@ -439,27 +474,30 @@ impl SspGpuDecoder {
         verify_crc: bool,
     ) -> Result<UploadedArchive, GpuError> {
         let prep = prepare_archive(ssp, verify_crc)?;
-        Ok(self.upload_prepared(device, &prep))
+        self.upload_prepared(device, &prep)
     }
 
-    /// Allocate a VRAM storage buffer for decoded output (with optional `COPY_SRC` for readback).
+    /// Allocate a VRAM storage buffer for decoded output (with optional `COPY_SRC` for readback),
+    /// validating `byte_len` against `device.limits()`.
     pub fn create_output_buffer(
         &self,
         device: &wgpu::Device,
         label: &str,
         byte_len: u64,
         allow_readback: bool,
-    ) -> wgpu::Buffer {
+    ) -> Result<wgpu::Buffer, GpuError> {
+        let size = byte_len.max(8);
+        check_storage_buffer_limit(device, "decoded VRAM output storage buffer", size)?;
         let mut usage = wgpu::BufferUsages::STORAGE;
         if allow_readback {
             usage |= wgpu::BufferUsages::COPY_SRC;
         }
-        device.create_buffer(&wgpu::BufferDescriptor {
+        Ok(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
-            size: byte_len.max(8),
+            size,
             usage,
             mapped_at_creation: false,
-        })
+        }))
     }
 
     /// Record a `decode_f64_exact` compute dispatch into `encoder` targeting `out_buf` (zero readback).
@@ -485,8 +523,7 @@ impl SspGpuDecoder {
             out_buf,
             uploaded.channel_desc_count,
             "ssp1-decode-f64-exact",
-        );
-        Ok(())
+        )
     }
 
     /// Record a `decode_f64_to_f32` compute dispatch into `encoder` targeting `out_buf` (zero readback).
@@ -512,8 +549,7 @@ impl SspGpuDecoder {
             out_buf,
             uploaded.channel_desc_count,
             "ssp1-decode-f64-to-f32",
-        );
-        Ok(())
+        )
     }
 
     /// Record a `decode_f32_native` compute dispatch into `encoder` targeting `out_buf` (zero readback).
@@ -539,8 +575,7 @@ impl SspGpuDecoder {
             out_buf,
             uploaded.channel_desc_count,
             "ssp1-decode-f32-native",
-        );
-        Ok(())
+        )
     }
 
     /// Record a `decode_timestamps_dod` compute dispatch into `encoder` targeting `out_buf` (zero readback).
@@ -550,7 +585,7 @@ impl SspGpuDecoder {
         encoder: &mut wgpu::CommandEncoder,
         uploaded: &UploadedArchive,
         out_buf: &wgpu::Buffer,
-    ) {
+    ) -> Result<(), GpuError> {
         self.record_dispatch(
             device,
             encoder,
@@ -560,7 +595,7 @@ impl SspGpuDecoder {
             out_buf,
             uploaded.ts_desc_count,
             "ssp1-decode-timestamps-dod",
-        );
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -574,10 +609,22 @@ impl SspGpuDecoder {
         out_buf: &wgpu::Buffer,
         work_items: u32,
         label: &str,
-    ) {
+    ) -> Result<(), GpuError> {
         if work_items == 0 {
-            return;
+            return Ok(());
         }
+        let total_wgs = work_items.div_ceil(WORKGROUP_SIZE);
+        let max_x = device.limits().max_compute_workgroups_per_dimension.max(1);
+        let wg_x = total_wgs.min(max_x);
+        let wg_y = total_wgs.div_ceil(max_x);
+        if wg_y > max_x {
+            return Err(GpuError::ExceedsDeviceLimit {
+                what: "2D compute workgroups",
+                requested: u64::from(total_wgs),
+                limit: u64::from(max_x) * u64::from(max_x),
+            });
+        }
+
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some(label),
             layout: &self.bgl,
@@ -602,7 +649,8 @@ impl SspGpuDecoder {
         });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bg, &[]);
-        pass.dispatch_workgroups(work_items.div_ceil(WORKGROUP_SIZE), 1, 1);
+        pass.dispatch_workgroups(wg_x, wg_y, 1);
+        Ok(())
     }
 
     /// Decode an `SSP1` `F64` archive directly into a new VRAM buffer (zero CPU readback).
@@ -615,7 +663,7 @@ impl SspGpuDecoder {
     ) -> Result<GpuDecodedBuffer, GpuError> {
         let byte_len = uploaded.f64_output_bytes()?;
         let out_buf =
-            self.create_output_buffer(device, "ssp1-vram-f64", byte_len, allow_readback);
+            self.create_output_buffer(device, "ssp1-vram-f64", byte_len, allow_readback)?;
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("ssp1-dispatch-f64-exact"),
         });
@@ -639,7 +687,7 @@ impl SspGpuDecoder {
     ) -> Result<GpuDecodedBuffer, GpuError> {
         let byte_len = uploaded.f32_output_bytes()?;
         let out_buf =
-            self.create_output_buffer(device, "ssp1-vram-f64-to-f32", byte_len, allow_readback);
+            self.create_output_buffer(device, "ssp1-vram-f64-to-f32", byte_len, allow_readback)?;
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("ssp1-dispatch-f64-to-f32"),
         });
@@ -663,7 +711,7 @@ impl SspGpuDecoder {
     ) -> Result<GpuDecodedBuffer, GpuError> {
         let byte_len = uploaded.f32_output_bytes()?;
         let out_buf =
-            self.create_output_buffer(device, "ssp1-vram-f32", byte_len, allow_readback);
+            self.create_output_buffer(device, "ssp1-vram-f32", byte_len, allow_readback)?;
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("ssp1-dispatch-f32-native"),
         });
@@ -687,11 +735,11 @@ impl SspGpuDecoder {
     ) -> Result<GpuDecodedBuffer, GpuError> {
         let byte_len = uploaded.timestamps_output_bytes()?;
         let out_buf =
-            self.create_output_buffer(device, "ssp1-vram-timestamps", byte_len, allow_readback);
+            self.create_output_buffer(device, "ssp1-vram-timestamps", byte_len, allow_readback)?;
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("ssp1-dispatch-timestamps"),
         });
-        self.encode_timestamps_dod(device, &mut enc, uploaded, &out_buf);
+        self.encode_timestamps_dod(device, &mut enc, uploaded, &out_buf)?;
         queue.submit(Some(enc.finish()));
         Ok(GpuDecodedBuffer {
             buffer: out_buf,
@@ -768,6 +816,30 @@ impl SspGpuDecoder {
         let raw = readback_bytes(device, queue, &gpu_buf.buffer, gpu_buf.byte_len)?;
         Ok(unpack_i64_slice(&raw, uploaded.total_samples as usize))
     }
+}
+
+fn check_storage_buffer_limit(
+    device: &wgpu::Device,
+    what: &'static str,
+    byte_len: u64,
+) -> Result<(), GpuError> {
+    let limits = device.limits();
+    if byte_len > limits.max_buffer_size {
+        return Err(GpuError::ExceedsDeviceLimit {
+            what,
+            requested: byte_len,
+            limit: limits.max_buffer_size,
+        });
+    }
+    let max_binding = u64::from(limits.max_storage_buffer_binding_size);
+    if byte_len > max_binding {
+        return Err(GpuError::ExceedsDeviceLimit {
+            what,
+            requested: byte_len,
+            limit: max_binding,
+        });
+    }
+    Ok(())
 }
 
 fn create_pipeline(

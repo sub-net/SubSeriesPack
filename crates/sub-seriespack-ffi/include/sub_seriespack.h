@@ -115,7 +115,10 @@ int32_t sub_seriespack_stream_finish(
     size_t *out_bytes_written
 );
 
-/* Return the number of samples pushed to `enc` (0 if `enc` is NULL or uninitialized). */
+/*
+ * Return the number of samples pushed to an initialized `enc`.
+ * Passing NULL or a zeroed/invalid-magic struct returns 0.
+ */
 uint64_t sub_seriespack_stream_sample_count(
     const SubSeriesPackStreamEncoder *enc
 );

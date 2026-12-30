@@ -13,6 +13,7 @@ use wasm_bindgen::prelude::*;
 
 /// Maximum exact integer magnitude representable in a JavaScript IEEE-754 `Number` (`2^53 - 1`).
 const JS_MAX_SAFE_INT: f64 = 9_007_199_254_740_991.0;
+const JS_MAX_SAFE_I64: i64 = 9_007_199_254_740_991;
 
 /// Return the `sub-seriespack-wasm` crate version string.
 #[wasm_bindgen]
@@ -30,10 +31,20 @@ fn f64_to_ts_ms(ts: f64) -> Result<i64, String> {
     if !ts.is_finite() {
         return Err("timestamp must be a finite number".into());
     }
-    if ts < -JS_MAX_SAFE_INT || ts > JS_MAX_SAFE_INT {
+    if !(-JS_MAX_SAFE_INT..=JS_MAX_SAFE_INT).contains(&ts) {
         return Err("timestamp exceeds JavaScript safe integer range".into());
     }
     Ok(ts.trunc() as i64)
+}
+
+#[inline]
+fn i64_to_js_safe_f64(ts: i64) -> Result<f64, String> {
+    if !(-JS_MAX_SAFE_I64..=JS_MAX_SAFE_I64).contains(&ts) {
+        return Err(format!(
+            "timestamp {ts} exceeds JavaScript Number exact safe integer range (±(2^53 - 1))"
+        ));
+    }
+    Ok(ts as f64)
 }
 
 #[inline]
@@ -338,9 +349,21 @@ pub fn decode_minmax_bins_channel(
 }
 
 /// Inspect `SSP1` archive header and block bounds without decoding sample payloads.
+///
+/// `t_first_ms` and `t_last_ms` are returned as exact JavaScript `Number`s (valid for all UTC
+/// millisecond timestamps within `±(2^53 - 1)` / ±285,000 years); archives with out-of-range
+/// `i64` timestamps return an error rather than silently losing millisecond precision.
 #[wasm_bindgen]
 pub fn archive_info(ssp: &[u8]) -> Result<JsValue, JsValue> {
     let info = archive_info_inner(ssp).map_err(to_js_error)?;
+    let t_first_js = match info.t_first_ms {
+        Some(t) => JsValue::from_f64(i64_to_js_safe_f64(t).map_err(to_js_error)?),
+        None => JsValue::NULL,
+    };
+    let t_last_js = match info.t_last_ms {
+        Some(t) => JsValue::from_f64(i64_to_js_safe_f64(t).map_err(to_js_error)?),
+        None => JsValue::NULL,
+    };
     let obj = Object::new();
     Reflect::set(
         &obj,
@@ -372,22 +395,8 @@ pub fn archive_info(ssp: &[u8]) -> Result<JsValue, JsValue> {
         &JsValue::from_str("is_monotonic"),
         &JsValue::from_bool(info.is_monotonic),
     )?;
-    match info.t_first_ms {
-        Some(t) => Reflect::set(
-            &obj,
-            &JsValue::from_str("t_first_ms"),
-            &JsValue::from_f64(t as f64),
-        )?,
-        None => Reflect::set(&obj, &JsValue::from_str("t_first_ms"), &JsValue::NULL)?,
-    };
-    match info.t_last_ms {
-        Some(t) => Reflect::set(
-            &obj,
-            &JsValue::from_str("t_last_ms"),
-            &JsValue::from_f64(t as f64),
-        )?,
-        None => Reflect::set(&obj, &JsValue::from_str("t_last_ms"), &JsValue::NULL)?,
-    };
+    Reflect::set(&obj, &JsValue::from_str("t_first_ms"), &t_first_js)?;
+    Reflect::set(&obj, &JsValue::from_str("t_last_ms"), &t_last_js)?;
     Ok(obj.into())
 }
 
@@ -476,6 +485,10 @@ mod tests {
         assert!(encode_f64_inner(&[1e20], &[10.0], 64).is_err());
         assert!(decode_range_f64_inner(b"BAD!", 0.0, 100.0).is_err());
         assert!(decode_minmax_bins_inner(b"BAD!", 0.0, 100.0, 0, 16).is_err());
+        assert!(i64_to_js_safe_f64(JS_MAX_SAFE_I64).is_ok());
+        assert!(i64_to_js_safe_f64(-JS_MAX_SAFE_I64).is_ok());
+        assert!(i64_to_js_safe_f64(JS_MAX_SAFE_I64 + 1).is_err());
+        assert!(i64_to_js_safe_f64(i64::MAX).is_err());
         assert_eq!(version(), env!("CARGO_PKG_VERSION"));
     }
 }

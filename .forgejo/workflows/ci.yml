@@ -127,7 +127,7 @@ jobs:
           bin_dir="${target_dir}/release"
           ver="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' Cargo.toml)"
           major="${ver%%.*}"
-          soname="$(readelf -d "${bin_dir}/libsub_seriespack.so" | awk '/\(SONAME\)/ { gsub(/^\[|\]$/, "", $NF); print $NF; exit }')"
+          soname="$(readelf -d "${bin_dir}/libsub_seriespack.so" | awk '/\(SONAME\)/ && !found { gsub(/^\[|\]$/, "", $NF); val = $NF; found = 1 } END { if (found) print val }')"
           if [[ "${soname}" != "libsub_seriespack.so.${major}" ]]; then
             echo "error: SONAME mismatch: got '${soname}', expected 'libsub_seriespack.so.${major}'" >&2
             exit 1

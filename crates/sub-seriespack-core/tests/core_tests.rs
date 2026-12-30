@@ -1361,3 +1361,139 @@ fn decode_into_reusable_buffers_preserve_capacity_and_match_allocating_api() {
         }
     }
 }
+
+#[test]
+fn dod_minus_2048_boundary_does_not_collide_with_eof_sentinel() {
+    use sub_seriespack_core::{
+        decode_dod_or_eof, encode_dod, encode_dod_eof, DeXorDecoderF64, DeXorEncoderF64,
+        SliceBitReader, SliceBitWriter,
+    };
+
+    // 1. Direct DoD round-trip for every boundary value in -2050..=-2046 and 2046..=2050.
+    let boundary_dods: [i64; 10] = [-2050, -2049, -2048, -2047, -2046, 2046, 2047, 2048, 2049, 2050];
+    let mut buf = [0u8; 256];
+    let mut w = SliceBitWriter::new(&mut buf);
+    for &d in &boundary_dods {
+        encode_dod(d, &mut w).unwrap();
+    }
+    encode_dod_eof(&mut w).unwrap();
+    w.flush().unwrap();
+    let bits = w.bits_written();
+
+    let mut r = SliceBitReader::with_bit_len(&buf, bits).unwrap();
+    for &expected in &boundary_dods {
+        assert_eq!(
+            decode_dod_or_eof(&mut r).unwrap(),
+            Some(expected),
+            "DoD round-trip mismatch for dod={expected}"
+        );
+    }
+    assert_eq!(decode_dod_or_eof(&mut r).unwrap(), None);
+
+    // 2. Concrete monotonic sequence [0, 3000, 3952] (d0=3000, d1=952 => dod=-2048) + continuation.
+    let mut seq = vec![0i64, 3000, 3952, 4904, 5856];
+    let mut cur_t = *seq.last().unwrap();
+    let mut cur_d = 952i64;
+    for &dod in &boundary_dods {
+        cur_d = cur_d.wrapping_add(dod);
+        cur_t = cur_t.wrapping_add(cur_d);
+        seq.push(cur_t);
+    }
+    let vals: Vec<f64> = (0..seq.len()).map(|i| 20.0 + (i as f64) * 0.25).collect();
+
+    // Streaming no_std codec must decode ALL samples (no premature EOF at sample 2).
+    let mut sbuf = [0u8; 1024];
+    let mut sw = SliceBitWriter::new(&mut sbuf);
+    let mut enc = DeXorEncoderF64::new();
+    for (&t, &v) in seq.iter().zip(vals.iter()) {
+        enc.push(t, v, &mut sw).unwrap();
+    }
+    enc.finish(&mut sw).unwrap();
+    let sbits = sw.bits_written();
+
+    let mut sr = SliceBitReader::with_bit_len(&sbuf, sbits).unwrap();
+    let mut dec = DeXorDecoderF64::new();
+    let mut decoded_ts = Vec::new();
+    let mut decoded_vals = Vec::new();
+    while let Some((t, v)) = dec.next(&mut sr).unwrap() {
+        decoded_ts.push(t);
+        decoded_vals.push(v);
+    }
+    assert_eq!(decoded_ts, seq, "streaming DoD truncated around dod=-2048");
+    assert_eq!(decoded_vals, vals);
+
+    // SSP1 archive round-trip must also succeed cleanly.
+    let packed = pack_f64(&seq, &[&vals], 64).unwrap();
+    let arch = SspArchive::open(&packed).unwrap();
+    let out = arch.decode_all_f64().unwrap();
+    assert_eq!(out.timestamps, seq);
+    assert_eq!(out.channels[0], vals);
+}
+
+#[test]
+fn adversarial_multichannel_oom_archive_rejected_at_open() {
+    use sub_seriespack_core::{
+        crc32c, BlockIndexEntry, SspHeader, ValueType, FLAG_HAS_FOOTER_INDEX, FLAG_MULTI_CHANNEL,
+        SSP1_HEADER_LEN, SSP1_VERSION,
+    };
+
+    // Craft a tiny archive claiming 4096 channels and 65,536 samples in a single block whose
+    // payload only contains the bare minimum per-channel headers (zero sample bitstream bytes).
+    let ch_count = 4096u32;
+    let fake_samples = 65_536u32;
+    let min_block_bytes = 24usize + (ch_count as usize) * (8 + 4);
+    let mut raw = vec![0u8; SSP1_HEADER_LEN + min_block_bytes];
+    let block_offset = SSP1_HEADER_LEN as u64;
+    let block_crc32 = crc32c(&raw[SSP1_HEADER_LEN..]);
+
+    let entry = BlockIndexEntry {
+        t_first_ms: 0,
+        t_last_ms: 1_000,
+        byte_offset: block_offset,
+        byte_len: min_block_bytes as u32,
+        sample_count: fake_samples,
+        channel_minmax: vec![(0.0, 0.0); ch_count as usize],
+        block_crc32,
+    };
+    let index_offset = raw.len() as u64;
+    entry.encode_into(&mut raw);
+    let index_byte_len = (raw.len() as u64 - index_offset) as u32;
+
+    let hdr = SspHeader {
+        version: SSP1_VERSION,
+        value_type: ValueType::F64,
+        flags: FLAG_HAS_FOOTER_INDEX | FLAG_MULTI_CHANNEL,
+        channel_count: ch_count,
+        block_count: 1,
+        total_samples: fake_samples as u64,
+        index_offset,
+        index_byte_len,
+        header_crc32: 0,
+    };
+    raw[..SSP1_HEADER_LEN].copy_from_slice(&hdr.encode());
+
+    // Must be rejected immediately in SspArchive::open without allocating 4096 * 65536 * 8 bytes.
+    assert!(
+        SspArchive::open(&raw).is_err(),
+        "adversarial multi-channel OOM archive must be rejected at open"
+    );
+}
+
+#[cfg(feature = "simd")]
+#[test]
+fn fma_div_pow10_preserves_signed_zero() {
+    use sub_seriespack_core::simd::fma_div_pow10_f64;
+
+    for k in 0usize..=20 {
+        assert_eq!(
+            fma_div_pow10_f64(-0.0, k).to_bits(),
+            (-0.0f64).to_bits(),
+            "fma_div_pow10_f64(-0.0, {k}) lost negative zero sign bit"
+        );
+        assert_eq!(
+            fma_div_pow10_f64(0.0, k).to_bits(),
+            0.0f64.to_bits(),
+            "fma_div_pow10_f64(+0.0, {k}) lost positive zero sign bit"
+        );
+    }
+}

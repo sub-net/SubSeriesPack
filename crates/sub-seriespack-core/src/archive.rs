@@ -1399,6 +1399,22 @@ impl<'a> SspArchive<'a> {
             if (entry.byte_len as u64) < min_block_bytes {
                 return Err(SeriesError::CorruptedStream("block byte_len too small"));
             }
+            // Enforce tight per-block wire bound: samples 2..n need >= 1 timestamp bit each and
+            // samples 1..n need >= 1 value bit per channel, each bitstream byte-padded.
+            let n_u64 = entry.sample_count as u64;
+            let rem_bytes = (entry.byte_len as u64) - min_block_bytes;
+            let min_ts_bytes = n_u64.saturating_sub(2).div_ceil(8);
+            let min_ch_bytes = (header.channel_count as u64)
+                .checked_mul((n_u64 - 1).div_ceil(8))
+                .ok_or(SeriesError::Overflow)?;
+            let min_rem_bytes = min_ts_bytes
+                .checked_add(min_ch_bytes)
+                .ok_or(SeriesError::Overflow)?;
+            if rem_bytes < min_rem_bytes {
+                return Err(SeriesError::CorruptedStream(
+                    "block byte_len too small for sample_count and channel_count",
+                ));
+            }
             if entry.byte_offset < expected_min_offset {
                 return Err(SeriesError::CorruptedStream(
                     "non-monotonic or overlapping block offset",
@@ -1816,12 +1832,26 @@ impl<'a> SspArchive<'a> {
         })
     }
 
-    /// Safe upper bound for pre-allocating sample vectors: every sample occupies at least 1 bit
-    /// on the wire, so `total_samples.min(data.len() * 8)` eliminates reallocation cascades on
-    /// valid archives while remaining strictly bounded against adversarial headers.
+    /// Tight wire-derived upper bound on rows across all channels: every sample past the block
+    /// header consumes at least `1 + channel_count` bits on the wire (`1` timestamp bit + `1` bit
+    /// per channel), bounding pre-allocation linearly in archive size even for `channel_count = 4096`.
+    #[inline]
+    fn max_samples_from_wire(&self) -> u64 {
+        let payload_bytes = self
+            .header
+            .index_offset
+            .saturating_sub(SSP1_HEADER_LEN as u64);
+        let bits_per_row = 1u128 + (self.header.channel_count as u128);
+        let max_payload_rows =
+            ((payload_bytes as u128).saturating_mul(8) / bits_per_row).min(u64::MAX as u128) as u64;
+        max_payload_rows.saturating_add((self.blocks.len() as u64).saturating_mul(2))
+    }
+
+    /// Safe upper bound for pre-allocating sample vectors, strictly bounded by wire capacity
+    /// across all channels against adversarial headers.
     #[inline]
     fn safe_sample_cap(&self, requested: u64) -> usize {
-        let max_from_wire = (self.data.len() as u64).saturating_mul(8);
+        let max_from_wire = self.max_samples_from_wire();
         usize::try_from(requested.min(max_from_wire)).unwrap_or(0)
     }
 
@@ -1832,17 +1862,25 @@ impl<'a> SspArchive<'a> {
             return Err(SeriesError::InvalidValueType(self.header.value_type as u8));
         }
         let ch_count = self.header.channel_count as usize;
-        let max_from_wire = (self.data.len() as u64).saturating_mul(8);
+        let max_from_wire = self.max_samples_from_wire();
 
         if self.header.total_samples <= max_from_wire {
             if let Ok(total) = usize::try_from(self.header.total_samples) {
-                out.timestamps.resize(total, 0);
+                if out.timestamps.capacity() == 0 {
+                    out.timestamps = vec![0i64; total];
+                } else {
+                    out.timestamps.resize(total, 0);
+                }
                 out.channels.truncate(ch_count);
                 while out.channels.len() < ch_count {
-                    out.channels.push(Vec::new());
+                    out.channels.push(vec![0.0f64; total]);
                 }
                 for ch in &mut out.channels {
-                    ch.resize(total, 0.0);
+                    if ch.capacity() == 0 {
+                        *ch = vec![0.0f64; total];
+                    } else {
+                        ch.resize(total, 0.0);
+                    }
                 }
 
                 let mut ch_slices: Vec<&mut [f64]> =
@@ -1926,8 +1964,8 @@ impl<'a> SspArchive<'a> {
         if num_blocks < 4 {
             return self.decode_all_f64_into(out);
         }
-        // Guard against adversarial headers claiming more samples than wire bits.
-        let max_from_wire = (self.data.len() as u64).saturating_mul(8);
+        // Guard against adversarial headers claiming more samples than wire bits across channels.
+        let max_from_wire = self.max_samples_from_wire();
         if self.header.total_samples > max_from_wire {
             return self.decode_all_f64_into(out);
         }
@@ -1941,13 +1979,24 @@ impl<'a> SspArchive<'a> {
         }
 
         let ch_count = self.header.channel_count as usize;
-        out.timestamps.resize(total, 0);
+        // Fresh zero-capacity vectors use `vec![0; total]` (`calloc` lazy zero pages faulted in
+        // parallel by workers), while pre-allocated caller buffers reuse existing pages via
+        // `resize` (a zero-cost no-op when lengths already match).
+        if out.timestamps.capacity() == 0 {
+            out.timestamps = vec![0i64; total];
+        } else {
+            out.timestamps.resize(total, 0);
+        }
         out.channels.truncate(ch_count);
         while out.channels.len() < ch_count {
-            out.channels.push(Vec::new());
+            out.channels.push(vec![0.0f64; total]);
         }
         for ch in &mut out.channels {
-            ch.resize(total, 0.0);
+            if ch.capacity() == 0 {
+                *ch = vec![0.0f64; total];
+            } else {
+                ch.resize(total, 0.0);
+            }
         }
 
         // Partition blocks and split output slices into disjoint per-worker mutable regions.
@@ -2503,11 +2552,12 @@ impl<'a> SspArchive<'a> {
             return Ok(raw_bins);
         }
 
-        let total = raw_bins.len();
+        let total = raw_bins.len() as u64;
+        let target_u64 = target as u64;
         let mut merged = Vec::with_capacity(target);
-        for b in 0..target {
-            let start = (b * total) / target;
-            let end = ((b + 1) * total) / target;
+        for b in 0..target_u64 {
+            let start = ((b * total) / target_u64) as usize;
+            let end = (((b + 1) * total) / target_u64) as usize;
             if start >= end {
                 continue;
             }

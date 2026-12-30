@@ -201,9 +201,9 @@ fn gpu_parity_pathological_ieee754_and_timestamp_extremes() {
         );
     }
 
-    // Pathological IEEE-754 F32 values.
+    // Pathological IEEE-754 F32 values (including signaling NaNs that FP evaluation would quiet).
     let mut vals_f32 = vec![21.4_f32; 512];
-    let specials_f32: [f32; 16] = [
+    let specials_f32: [f32; 18] = [
         0.0,
         -0.0,
         f32::MIN_POSITIVE,
@@ -214,8 +214,10 @@ fn gpu_parity_pathological_ieee754_and_timestamp_extremes() {
         f32::INFINITY,
         f32::NEG_INFINITY,
         f32::NAN,
-        f32::from_bits(0x7FC0_1234),
-        f32::from_bits(0xFFC0_0042),
+        f32::from_bits(0x7FC0_1234), // quiet payload NaN
+        f32::from_bits(0xFFC0_0042), // negative quiet payload NaN
+        f32::from_bits(0x7F80_0001), // positive signaling NaN
+        f32::from_bits(0xFF80_0042), // negative signaling NaN
         0.29_f32,
         -0.29_f32,
         1e-18_f32,

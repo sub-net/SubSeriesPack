@@ -44,8 +44,9 @@ pub fn encode_dod<W: BitWriter>(dod: i64, out: &mut W) -> Result<(), SeriesError
         out.write_bits((0b1110u64 << 12) | payload, 16)
     } else {
         let zz = zigzag_encode_i64(dod);
-        // Because |dod| > 2048, zz >= 4097, so bit_len is always in 13..=64.
-        let bit_len = (64 - zz.leading_zeros()) as u8;
+        // For `dod == -2048`, `zz == 4095` (12 bits); clamp to `>= 13` so `(bit_len - 12) >= 1`
+        // and never collides with the reserved `1111_000000` streaming EOF sentinel.
+        let bit_len = ((64 - zz.leading_zeros()) as u8).max(13);
         let tag = (0b1111u64 << 6) | ((bit_len - 12) as u64);
         if bit_len <= 54 {
             out.write_bits((tag << bit_len) | zz, 10 + bit_len)

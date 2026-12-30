@@ -1,11 +1,13 @@
-// Entry point: 100% bit-exact SSP1 F32 -> VRAM array<f32> native compute decoder.
-// Uses 2-multiply 0.5-ULP exact f32 reciprocal division, Case-0 bursts, and
+// Entry point: 100% bit-exact SSP1 F32 -> VRAM array<u32> (raw IEEE-754 f32 bits).
+// Stores raw u32 bits in shared memory & output storage so signaling NaNs are preserved
+// 100% bit-exact without WGSL FP canonicalization. Uses 2-multiply 0.5-ULP exact f32
+// reciprocal division, Case-0 bursts, 2D workgroup dispatch, workgroupUniformLoad, and
 // 32-thread full-warp 128-byte coalesced GDDR6X shared-memory tile writes.
 
 @group(0) @binding(2)
-var<storage, read_write> out_f32: array<f32>;
+var<storage, read_write> out_u32: array<u32>;
 
-var<workgroup> tile_f32: array<f32, 2112>;
+var<workgroup> tile_u32: array<u32, 2112>;
 var<workgroup> wg_out_off: array<u32, 64>;
 var<workgroup> wg_cnt: array<u32, 64>;
 var<workgroup> wg_max: array<u32, 64>;
@@ -47,21 +49,24 @@ fn compute_alpha_pair_f32_wgsl(prev_bits32: u32, q: i32, delta: u32) -> AlphaPai
 
 @compute @workgroup_size(64)
 fn decode_f32_native(
-    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(num_workgroups) num_wgs: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>,
 ) {
-    let idx = gid.x;
     let lid = lid_v.x;
+    let idx = (wg_id.y * num_wgs.x + wg_id.x) * 64u + lid;
     let is_valid = idx < arrayLength(&descs);
 
     var n: u32 = 0u;
     var payload_off: u32 = 0u;
+    var payload_bits: u32 = 0u;
     var prev_bits: u32 = 0u;
 
     if (is_valid) {
         let d = descs[idx];
         n = d.sample_count;
         payload_off = d.payload_byte_off;
+        payload_bits = d.bit_len;
         prev_bits = d.first_lo;
         wg_out_off[lid] = d.out_offset;
         wg_cnt[lid] = n;
@@ -83,9 +88,10 @@ fn decode_f32_native(
     workgroupBarrier();
     if (lid < 2u) { wg_max[lid] = max(wg_max[lid], wg_max[lid + 2u]); }
     workgroupBarrier();
-    let max_n = max(wg_max[0], wg_max[1]);
+    if (lid == 0u) { wg_max[0] = max(wg_max[0], wg_max[1]); }
+    let max_n = workgroupUniformLoad(&wg_max[0]);
 
-    var br = br_init(payload_off);
+    var br = br_init(payload_off, payload_bits);
     var prev_q: i32 = 0;
     var prev_delta: u32 = 0u;
     var prev_alpha_sign: i32 = 0;
@@ -103,7 +109,7 @@ fn decode_f32_native(
         if (is_valid && i < n) {
             let tile_end = min(tile_base + 32u, n);
             if (i == 0u) {
-                tile_f32[my_row] = bitcast<f32>(prev_bits);
+                tile_u32[my_row] = prev_bits;
                 i = 1u;
             }
             while (i < tile_end) {
@@ -113,9 +119,8 @@ fn decode_f32_native(
                 if (zeros > 0u) {
                     br.acc = u64_shl(br.acc, zeros);
                     br.acc_bits -= zeros;
-                    let f = bitcast<f32>(prev_bits);
                     for (var k: u32 = 0u; k < zeros; k += 1u) {
-                        tile_f32[my_row + (i - tile_base)] = f;
+                        tile_u32[my_row + (i - tile_base)] = prev_bits;
                         i += 1u;
                     }
                     continue;
@@ -178,7 +183,7 @@ fn decode_f32_native(
                     let v_int = u64_add(prev_alpha_scaled, beta);
                     prev_bits = decimal_to_f32_exact(v_int, prev_q);
                 }
-                tile_f32[my_row + (i - tile_base)] = bitcast<f32>(prev_bits);
+                tile_u32[my_row + (i - tile_base)] = prev_bits;
                 i += 1u;
             }
         }
@@ -188,7 +193,7 @@ fn decode_f32_native(
         for (var k: u32 = 0u; k < 32u; k += 1u) {
             let row = row_start + k;
             if (g_idx < wg_cnt[row]) {
-                out_f32[wg_out_off[row] + g_idx] = tile_f32[row * 33u + lane];
+                out_u32[wg_out_off[row] + g_idx] = tile_u32[row * 33u + lane];
             }
         }
         workgroupBarrier();

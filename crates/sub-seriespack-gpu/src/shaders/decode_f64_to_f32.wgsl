@@ -13,15 +13,17 @@ var<workgroup> wg_max: array<u32, 64>;
 
 @compute @workgroup_size(64)
 fn decode_f64_to_f32(
-    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(num_workgroups) num_wgs: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>,
 ) {
-    let idx = gid.x;
     let lid = lid_v.x;
+    let idx = (wg_id.y * num_wgs.x + wg_id.x) * 64u + lid;
     let is_valid = idx < arrayLength(&descs);
 
     var n: u32 = 0u;
     var payload_off: u32 = 0u;
+    var payload_bits: u32 = 0u;
     var prev_bits = vec2<u32>(0u, 0u);
     var prev_f32: f32 = 0.0;
 
@@ -29,6 +31,7 @@ fn decode_f64_to_f32(
         let d = descs[idx];
         n = d.sample_count;
         payload_off = d.payload_byte_off;
+        payload_bits = d.bit_len;
         prev_bits = vec2<u32>(d.first_lo, d.first_hi);
         prev_f32 = f64_bits_to_f32(prev_bits);
         wg_out_off[lid] = d.out_offset;
@@ -51,9 +54,10 @@ fn decode_f64_to_f32(
     workgroupBarrier();
     if (lid < 2u) { wg_max[lid] = max(wg_max[lid], wg_max[lid + 2u]); }
     workgroupBarrier();
-    let max_n = max(wg_max[0], wg_max[1]);
+    if (lid == 0u) { wg_max[0] = max(wg_max[0], wg_max[1]); }
+    let max_n = workgroupUniformLoad(&wg_max[0]);
 
-    var br = br_init(payload_off);
+    var br = br_init(payload_off, payload_bits);
     var prev_q: i32 = 0;
     var prev_delta: u32 = 0u;
     var prev_alpha_sign: i32 = 0;

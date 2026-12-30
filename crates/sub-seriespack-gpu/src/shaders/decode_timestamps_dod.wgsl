@@ -71,12 +71,17 @@ fn bswap32(x: u32) -> u32 {
         | ((x & 0xFF000000u) >> 24u);
 }
 
-fn br_init(byte_offset: u32) -> BitCursor {
+fn br_init(byte_offset: u32, bit_len: u32) -> BitCursor {
     var c: BitCursor;
-    let wl = arrayLength(&ssp_words);
+    let byte_end = byte_offset + ((bit_len + 7u) >> 3u);
+    let wl = min(arrayLength(&ssp_words), (byte_end + 3u) >> 2u);
     let wi = byte_offset >> 2u;
     let rem = byte_offset & 3u;
-    let w0 = bswap32(select(0u, ssp_words[wi], wi < wl));
+    var raw: u32 = 0u;
+    if (wi < wl) {
+        raw = ssp_words[wi];
+    }
+    let w0 = bswap32(raw);
     c.word_pos = wi + 1u;
     c.word_len = wl;
     c.acc = vec2<u32>(0u, w0 << (rem << 3u));
@@ -87,7 +92,11 @@ fn br_init(byte_offset: u32) -> BitCursor {
 fn br_refill(c: ptr<function, BitCursor>) {
     if ((*c).acc_bits <= 32u) {
         let wp = (*c).word_pos;
-        let w = bswap32(select(0u, ssp_words[wp], wp < (*c).word_len));
+        var raw: u32 = 0u;
+        if (wp < (*c).word_len) {
+            raw = ssp_words[wp];
+        }
+        let w = bswap32(raw);
         (*c).word_pos = wp + 1u;
         let shift = 32u - (*c).acc_bits;
         let added = u64_shl(vec2<u32>(w, 0u), shift);
@@ -115,15 +124,17 @@ fn br_read_u64(c: ptr<function, BitCursor>, n: u32) -> vec2<u32> {
 
 @compute @workgroup_size(64)
 fn decode_timestamps_dod(
-    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(num_workgroups) num_wgs: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>,
 ) {
-    let idx = gid.x;
     let lid = lid_v.x;
+    let idx = (wg_id.y * num_wgs.x + wg_id.x) * 64u + lid;
     let is_valid = idx < arrayLength(&descs);
 
     var n: u32 = 0u;
     var payload_off: u32 = 0u;
+    var payload_bits: u32 = 0u;
     var t0 = vec2<u32>(0u, 0u);
     var delta = vec2<u32>(0u, 0u);
 
@@ -131,6 +142,7 @@ fn decode_timestamps_dod(
         let d = descs[idx];
         n = d.sample_count;
         payload_off = d.payload_byte_off;
+        payload_bits = d.ts_bit_len;
         t0 = vec2<u32>(d.t0_lo, d.t0_hi);
         delta = vec2<u32>(d.dt0_lo, d.dt0_hi);
         wg_out_off[lid] = d.out_offset;
@@ -153,9 +165,10 @@ fn decode_timestamps_dod(
     workgroupBarrier();
     if (lid < 2u) { wg_max[lid] = max(wg_max[lid], wg_max[lid + 2u]); }
     workgroupBarrier();
-    let max_n = max(wg_max[0], wg_max[1]);
+    if (lid == 0u) { wg_max[0] = max(wg_max[0], wg_max[1]); }
+    let max_n = workgroupUniformLoad(&wg_max[0]);
 
-    var br = br_init(payload_off);
+    var br = br_init(payload_off, payload_bits);
     var ts = t0;
 
     let my_row = lid * 17u;

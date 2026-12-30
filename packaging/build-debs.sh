@@ -66,7 +66,7 @@ for f in "${CLI}" "${SO}" "${A}" "${HDR}" "${PC_IN}" "${ROOT}/LICENSE" "${ROOT}/
     [[ -f "${f}" ]] || { echo "error: missing ${f}" >&2; exit 1; }
 done
 
-SONAME="$(readelf -d "${SO}" | awk '/\(SONAME\)/ { gsub(/^\[|\]$/, "", $NF); print $NF; exit }')"
+SONAME="$(readelf -d "${SO}" | awk '/\(SONAME\)/ && !found { gsub(/^\[|\]$/, "", $NF); val = $NF; found = 1 } END { if (found) print val }')"
 if [[ "${SONAME}" != "libsub_seriespack.so.${SOMAJOR}" ]]; then
     echo "error: SONAME is '${SONAME}', expected libsub_seriespack.so.${SOMAJOR}" >&2
     exit 1
@@ -100,7 +100,7 @@ EOF
     local line
     if line="$(cd "${work}" && dpkg-shlibdeps -O "${elf}" 2>/dev/null)"; then
         local deps
-        deps="$(printf '%s\n' "${line}" | awk -F'^shlibs:Depends=' 'NF==2 { print $2; exit }')"
+        deps="$(printf '%s\n' "${line}" | awk -F'^shlibs:Depends=' 'NF==2 && !found { val = $2; found = 1 } END { if (found) print val }')"
         if [[ -n "${deps}" ]]; then
             printf '%s' "${deps}"
             return

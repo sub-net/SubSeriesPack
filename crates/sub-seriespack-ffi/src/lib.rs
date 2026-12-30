@@ -301,6 +301,7 @@ pub unsafe extern "C" fn sub_seriespack_stream_init(
             state: FixedBufStreamStateF64::new(),
         };
         unsafe {
+            ptr::write_bytes(out_buf, 0, out_cap);
             ptr::write(enc.cast::<StreamEncInner>(), inner);
         }
         SUB_SERIESPACK_OK
@@ -321,8 +322,13 @@ pub unsafe extern "C" fn sub_seriespack_stream_push(
         if enc.is_null() {
             return set_static_error(SUB_SERIESPACK_ERR_NULL, b"null encoder pointer\0");
         }
-        let inner = unsafe { &mut *enc.cast::<StreamEncInner>() };
-        if inner.magic != STREAM_ENC_MAGIC || inner.out_buf.is_null() {
+        let raw = enc.cast::<StreamEncInner>();
+        let magic = unsafe { ptr::read_unaligned(ptr::addr_of!((*raw).magic)) };
+        if magic != STREAM_ENC_MAGIC {
+            return set_static_error(SUB_SERIESPACK_ERR_ARG, b"uninitialized stream encoder\0");
+        }
+        let inner = unsafe { &mut *raw };
+        if inner.out_buf.is_null() {
             return set_static_error(SUB_SERIESPACK_ERR_ARG, b"uninitialized stream encoder\0");
         }
         let out_slice = unsafe { slice::from_raw_parts_mut(inner.out_buf, inner.out_cap) };
@@ -347,8 +353,13 @@ pub unsafe extern "C" fn sub_seriespack_stream_finish(
         if enc.is_null() {
             return set_static_error(SUB_SERIESPACK_ERR_NULL, b"null encoder pointer\0");
         }
-        let inner = unsafe { &mut *enc.cast::<StreamEncInner>() };
-        if inner.magic != STREAM_ENC_MAGIC || inner.out_buf.is_null() {
+        let raw = enc.cast::<StreamEncInner>();
+        let magic = unsafe { ptr::read_unaligned(ptr::addr_of!((*raw).magic)) };
+        if magic != STREAM_ENC_MAGIC {
+            return set_static_error(SUB_SERIESPACK_ERR_ARG, b"uninitialized stream encoder\0");
+        }
+        let inner = unsafe { &mut *raw };
+        if inner.out_buf.is_null() {
             return set_static_error(SUB_SERIESPACK_ERR_ARG, b"uninitialized stream encoder\0");
         }
         let out_slice = unsafe { slice::from_raw_parts_mut(inner.out_buf, inner.out_cap) };
@@ -373,10 +384,12 @@ pub unsafe extern "C" fn sub_seriespack_stream_sample_count(
     if enc.is_null() {
         return 0;
     }
-    let inner = unsafe { &*enc.cast::<StreamEncInner>() };
-    if inner.magic != STREAM_ENC_MAGIC {
+    let raw = enc.cast::<StreamEncInner>();
+    let magic = unsafe { ptr::read_unaligned(ptr::addr_of!((*raw).magic)) };
+    if magic != STREAM_ENC_MAGIC {
         return 0;
     }
+    let inner = unsafe { &*raw };
     inner.state.sample_count()
 }
 
@@ -425,8 +438,13 @@ pub unsafe extern "C" fn sub_seriespack_stream_dec_next(
         if dec.is_null() || out_ts_ms.is_null() || out_val.is_null() {
             return set_static_error(SUB_SERIESPACK_ERR_NULL, b"null pointer argument\0");
         }
-        let inner = unsafe { &mut *dec.cast::<StreamDecInner>() };
-        if inner.magic != STREAM_DEC_MAGIC || inner.in_buf.is_null() {
+        let raw = dec.cast::<StreamDecInner>();
+        let magic = unsafe { ptr::read_unaligned(ptr::addr_of!((*raw).magic)) };
+        if magic != STREAM_DEC_MAGIC {
+            return set_static_error(SUB_SERIESPACK_ERR_ARG, b"uninitialized stream decoder\0");
+        }
+        let inner = unsafe { &mut *raw };
+        if inner.in_buf.is_null() {
             return set_static_error(SUB_SERIESPACK_ERR_ARG, b"uninitialized stream decoder\0");
         }
         let in_slice = unsafe { slice::from_raw_parts(inner.in_buf, inner.in_len) };
@@ -830,6 +848,28 @@ mod tests {
         assert_eq!(
             unsafe { sub_seriespack_stream_push(enc2, 1000, 22.5) },
             SUB_SERIESPACK_ERR_BUFFER
+        );
+
+        // Invalid-magic structs (including non-0/1 bytes at bool offsets) must fail cleanly.
+        let mut bogus_enc = SubSeriesPackStreamEncoder {
+            _opaque: [0x5555_5555_5555_5555; 16],
+        };
+        assert_eq!(unsafe { sub_seriespack_stream_sample_count(&bogus_enc) }, 0);
+        assert_eq!(
+            unsafe { sub_seriespack_stream_push(&mut bogus_enc, 1000, 1.0) },
+            SUB_SERIESPACK_ERR_ARG
+        );
+        assert_eq!(
+            unsafe { sub_seriespack_stream_finish(&mut bogus_enc, &mut written) },
+            SUB_SERIESPACK_ERR_ARG
+        );
+
+        let mut bogus_dec = SubSeriesPackStreamDecoder {
+            _opaque: [0x5555_5555_5555_5555; 16],
+        };
+        assert_eq!(
+            unsafe { sub_seriespack_stream_dec_next(&mut bogus_dec, &mut ts, &mut v) },
+            SUB_SERIESPACK_ERR_ARG
         );
     }
 
