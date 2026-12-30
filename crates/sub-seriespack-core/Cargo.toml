@@ -14,7 +14,10 @@ categories = ["compression", "encoding", "no-std", "embedded"]
 [features]
 default = ["alloc"]
 alloc = []
-parallel = ["alloc"]
+std = []
+simd = []
+avx512 = ["simd"]
+parallel = ["alloc", "std"]
 
 [lib]
 path = "src/lib.rs"

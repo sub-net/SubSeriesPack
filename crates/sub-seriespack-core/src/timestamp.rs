@@ -178,9 +178,16 @@ pub(crate) fn decode_dod_slice_fast(
                 inp.consume_buffered(zeros as u8);
             }
             let slice = &mut dst[i..i + zeros];
-            for slot in slice.iter_mut() {
-                prev_ts = prev_ts.wrapping_add(prev_delta);
-                *slot = prev_ts;
+            #[cfg(feature = "simd")]
+            {
+                prev_ts = crate::simd::fill_arithmetic_i64(slice, prev_ts, prev_delta);
+            }
+            #[cfg(not(feature = "simd"))]
+            {
+                for slot in slice.iter_mut() {
+                    prev_ts = prev_ts.wrapping_add(prev_delta);
+                    *slot = prev_ts;
+                }
             }
             i += zeros;
             continue;

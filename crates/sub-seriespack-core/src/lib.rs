@@ -3,17 +3,22 @@
 //! + seekable `SSP1` block archive format.
 //!
 //! - Compile with `--no-default-features` for zero-heap-allocation `O(1)`-SRAM MCU streaming
-//!   (`DeXorEncoderF64`, `DeXorDecoderF64`, `DeXorEncoderF32`, `DeXorDecoderF32`, `SliceBitWriter`,
-//!   `SliceBitReader`, `FixedBufStreamStateF64`, `FixedBufDecodeStateF64`).
+//!   with `#![forbid(unsafe_code)]` (`DeXorEncoderF64`, `DeXorDecoderF64`, `DeXorEncoderF32`,
+//!   `DeXorDecoderF32`, `SliceBitWriter`, `SliceBitReader`, `FixedBufStreamStateF64`,
+//!   `FixedBufDecodeStateF64`).
 //! - Enable the default `alloc` feature for the seekable `SSP1` multi-block container
 //!   (`BlockWriter`, `BlockReader`, `SspArchive`, `pack_f64`, `pack_f32`).
+//! - Enable optional `simd` (and `avx512`) for zero-dependency explicit SIMD acceleration
+//!   (SSE4.2 / AArch64 hardware CRC-32C, AVX2 / AVX-512 / NEON / WASM `simd128` kernels).
+//! - Enable optional `parallel` (`alloc` + `std`) for zero-dependency multi-core block codec.
 
 #![no_std]
-#![forbid(unsafe_code)]
+#![cfg_attr(not(feature = "simd"), forbid(unsafe_code))]
+#![cfg_attr(feature = "simd", deny(unsafe_op_in_unsafe_fn))]
 
 #[cfg(feature = "alloc")]
 extern crate alloc;
-#[cfg(feature = "parallel")]
+#[cfg(feature = "std")]
 extern crate std;
 
 pub mod bits;
@@ -21,6 +26,8 @@ pub mod crc32;
 pub mod decimal;
 pub mod dexor;
 pub mod error;
+#[cfg(feature = "simd")]
+pub mod simd;
 pub mod stream;
 pub mod timestamp;
 pub mod wire;
@@ -49,8 +56,8 @@ pub use wire::{
 
 #[cfg(feature = "alloc")]
 pub use archive::{
-    flatten_minmax_bins, pack_f32, pack_f64, ArchiveBitStats, BlockReader, BlockWriter,
-    DecodedSeriesF32, DecodedSeriesF64, MinMaxBin, SspArchive,
+    flatten_minmax_bins, pack_f32, pack_f64, ArchiveBitStats, BlockChannelSlice, BlockReader,
+    BlockTsSlice, BlockWriter, DecodedSeriesF32, DecodedSeriesF64, MinMaxBin, SspArchive,
 };
 #[cfg(feature = "parallel")]
 pub use archive::pack_f64_parallel;

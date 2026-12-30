@@ -15,5 +15,9 @@ categories = ["compression", "encoding", "api-bindings"]
 name = "sub_seriespack"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
+[features]
+default = []
+avx512 = ["sub-seriespack-core/avx512"]
+
 [dependencies]
-sub-seriespack-core = { path = "../sub-seriespack-core" }
+sub-seriespack-core = { path = "../sub-seriespack-core", features = ["alloc", "std", "simd"] }

@@ -1,0 +1,23 @@
+[package]
+name = "sub-seriespack-gpu"
+description = "Portable wgpu WGSL GPU bulk-to-VRAM compute decoder for SubSeriesPack (SSP1)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["timeseries", "telemetry", "dexor", "wgpu", "wgsl"]
+categories = ["compression", "graphics"]
+
+[dependencies]
+bytemuck = { version = "1.24", features = ["derive"] }
+sub-seriespack-core = { path = "../sub-seriespack-core" }
+wgpu = "24"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pollster = "0.4"
+
+[dev-dependencies]
+naga = { version = "24", features = ["wgsl-in"] }

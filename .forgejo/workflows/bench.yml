@@ -18,16 +18,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build release CLI
+      - name: Build release CLI (SIMD + AVX-512)
         run: |
           set -euo pipefail
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
           rustc --version
           cargo --version
+          if command -v lscpu >/dev/null 2>&1; then
+            lscpu | awk '/^Model name:|^Flags:/ { print }'
+          elif [[ -r /proc/cpuinfo ]]; then
+            awk -F: '/^(model name|flags)[[:space:]]*:/ { print; if (++n >= 2) exit }' /proc/cpuinfo
+          fi
           export CARGO_TARGET_DIR="${RUNNER_TEMP:-/tmp}/subseriespack-bench-target"
           rm -rf "${CARGO_TARGET_DIR}"
           mkdir -p "${CARGO_TARGET_DIR}"
-          cargo build --locked --release -p sub-seriespack-cli --bin sub-seriespack
+          cargo build --locked --release -p sub-seriespack-cli --features avx512 --bin sub-seriespack
 
       - name: Run Section 5.2 gate check and 4-profile stress suite
         run: |

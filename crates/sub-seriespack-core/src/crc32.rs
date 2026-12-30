@@ -48,9 +48,21 @@ impl Crc32cHasher {
         Self { state: 0xFFFF_FFFF }
     }
 
-    /// Feeds a byte slice into the checksum state (8 bytes/iteration fast path).
+    /// Feeds a byte slice into the checksum state (hardware SSE4.2 / AArch64 CRC-32C when
+    /// `feature = "simd"` is enabled and supported; slicing-by-8 fallback otherwise).
     #[inline]
     pub fn update(&mut self, data: &[u8]) {
+        #[cfg(feature = "simd")]
+        if let Some(next) = crate::simd::crc32c_update_hw(self.state, data) {
+            self.state = next;
+            return;
+        }
+        self.update_scalar(data);
+    }
+
+    /// Pure-Rust slicing-by-8 CRC-32C update (zero `unsafe`).
+    #[inline]
+    pub fn update_scalar(&mut self, data: &[u8]) {
         let mut crc = self.state;
         let mut chunks = data.chunks_exact(8);
         for c in &mut chunks {

@@ -15,5 +15,10 @@ categories = ["command-line-utilities", "compression"]
 name = "sub-seriespack"
 path = "src/main.rs"
 
+[features]
+default = []
+avx512 = ["sub-seriespack-core/avx512"]
+parallel = ["sub-seriespack-core/parallel"]
+
 [dependencies]
-sub-seriespack-core = { path = "../sub-seriespack-core" }
+sub-seriespack-core = { path = "../sub-seriespack-core", features = ["alloc", "std", "simd"] }

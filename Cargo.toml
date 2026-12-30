@@ -5,6 +5,7 @@ members = [
     "crates/sub-seriespack-cli",
     "crates/sub-seriespack-ffi",
     "crates/sub-seriespack-wasm",
+    "crates/sub-seriespack-gpu",
 ]
 exclude = [
     "crates/sub-seriespack-bench",

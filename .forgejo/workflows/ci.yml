@@ -17,7 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check core (no_std, zero-alloc)
+      - name: Check core (no_std, zero-alloc, forbid unsafe)
         run: |
           set -euo pipefail
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
@@ -29,7 +29,7 @@ jobs:
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
           cargo check --locked --all-features -p sub-seriespack-core
 
-      - name: Check bare-metal zero-alloc & wasm32 targets
+      - name: Check bare-metal zero-alloc, wasm32 (+simd128), and gpu targets
         run: |
           set -euo pipefail
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
@@ -56,6 +56,22 @@ jobs:
           cargo check --locked --no-default-features -p sub-seriespack-core --target wasm32-unknown-unknown
           cargo check --locked -p sub-seriespack-wasm --target wasm32-unknown-unknown
           cargo clippy --locked -p sub-seriespack-wasm --target wasm32-unknown-unknown -- -D warnings
+          RUSTFLAGS="-C target-feature=+simd128" \
+            cargo check --locked --target wasm32-unknown-unknown -p sub-seriespack-wasm --features simd
+          cargo check --locked --target wasm32-unknown-unknown -p sub-seriespack-gpu
+
+      - name: Clippy and test core (SIMD + AVX-512 + parallel)
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo clippy --locked -p sub-seriespack-core --all-targets --features "alloc,std,simd,avx512,parallel" -- -D warnings
+          cargo test --locked -p sub-seriespack-core --features "alloc,std,simd,avx512,parallel" --no-fail-fast
+
+      - name: Validate GPU WGSL shaders (naga baseline)
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo test --locked -p sub-seriespack-gpu --test wgsl_validation
 
       - name: Clippy (workspace, all targets, all features)
         run: |

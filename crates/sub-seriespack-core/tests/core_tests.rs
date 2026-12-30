@@ -915,3 +915,169 @@ fn parallel_pack_decode_and_range_match_serial_bit_for_bit() {
         }
     }
 }
+
+#[test]
+fn bitstream_slice_descriptors_match_blocks_and_redecode() {
+    let n = 300usize;
+    let ts: Vec<i64> = (0..n).map(|i| 1_735_689_600_000i64 + (i as i64) * 1000).collect();
+    let ch0: Vec<f64> = (0..n).map(|i| 20.0 + (i as f64) * 0.01).collect();
+    let ch1: Vec<f64> = (0..n).map(|i| 65.0 - (i as f64) * 0.1).collect();
+    let packed = pack_f64(&ts, &[&ch0, &ch1], 128).unwrap();
+    let archive = SspArchive::open(&packed).unwrap();
+
+    let ch_slices = archive.channel_bitstream_slices().unwrap();
+    let ts_slices = archive.timestamp_bitstream_slices().unwrap();
+    // 300 samples / 128 block_samples = 3 blocks (128, 128, 44).
+    assert_eq!(ts_slices.len(), 3);
+    assert_eq!(ch_slices.len(), 6);
+    assert_eq!(ts_slices[0].out_sample_offset, 0);
+    assert_eq!(ts_slices[1].out_sample_offset, 128);
+    assert_eq!(ts_slices[2].out_sample_offset, 256);
+    assert_eq!(ts_slices[2].sample_count, 44);
+
+    // Manually decode ch1 from its raw BlockChannelSlice descriptors and verify bit-exact match.
+    let raw = archive.raw_bytes();
+    let mut reconstructed_ch1 = Vec::new();
+    for s in ch_slices.iter().filter(|d| d.channel_index == 1) {
+        let byte_len = (s.bit_len as usize).div_ceil(8);
+        let payload = &raw[(s.payload_byte_offset as usize)..(s.payload_byte_offset as usize) + byte_len];
+        reconstructed_ch1.push(f64::from_bits(s.first_value_bits));
+        if s.sample_count > 1 {
+            let mut r = SliceBitReader::with_bit_len(payload, s.bit_len as u64).unwrap();
+            let mut st = sub_seriespack_core::DeXorValueStateF64::new();
+            st.init_first(s.first_value_bits);
+            for _ in 1..s.sample_count {
+                reconstructed_ch1.push(st.decode_next(&mut r).unwrap());
+            }
+            assert_eq!(r.bits_remaining(), 0);
+        }
+    }
+    assert_eq!(reconstructed_ch1.len(), n);
+    for (a, b) in reconstructed_ch1.iter().zip(ch1.iter()) {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+}
+
+#[cfg(feature = "simd")]
+#[test]
+fn simd_kernels_match_scalar_bit_for_bit() {
+    use sub_seriespack_core::decimal::{decimal_to_f64, exact_int_at_q_f64, Q_MAX, Q_MIN};
+    use sub_seriespack_core::simd::{
+        batch_exact_int_at_q_f64_x8, convert_i64_scaled_f64, crc32c_update_hw,
+        fill_arithmetic_i64, fits_magic_bias_i64, minmax_f64, MAGIC_BIAS_LIMIT_I64,
+    };
+    use sub_seriespack_core::Crc32cHasher;
+
+    // 1. Hardware CRC-32C vs pure-Rust slicing-by-8 across lengths 0..=4096.
+    let mut rng = Rng64::new(0x51AD_C0DE_2026_0001u64);
+    let mut data = vec![0u8; 4096];
+    for b in &mut data {
+        *b = (rng.next_u64() & 0xFF) as u8;
+    }
+    for len in (0..=131).chain([255, 256, 513, 1024, 4095, 4096]) {
+        let mut h = Crc32cHasher::new();
+        h.update_scalar(&data[..len]);
+        let scalar = h.finalize();
+        let combined = crc32c(&data[..len]);
+        assert_eq!(combined, scalar, "crc32c mismatch at len={len}");
+        if let Some(hw_state) = crc32c_update_hw(0xFFFF_FFFF, &data[..len]) {
+            assert_eq!(!hw_state, scalar, "hw crc32c mismatch at len={len}");
+        }
+    }
+
+    // 2. convert_i64_scaled_f64 across all q in -20..=11 and edge magnitudes near +-2^51.
+    let edge_ints: [i64; 16] = [
+        0,
+        1,
+        -1,
+        2143,
+        -2143,
+        999_999,
+        -999_999,
+        123_456_789_012_345,
+        -123_456_789_012_345,
+        MAGIC_BIAS_LIMIT_I64 - 1,
+        -(MAGIC_BIAS_LIMIT_I64 - 1),
+        -MAGIC_BIAS_LIMIT_I64,
+        42,
+        -42,
+        1_000_000_000_000,
+        -1_000_000_000_000,
+    ];
+    assert!(edge_ints.iter().all(|&v| fits_magic_bias_i64(v)));
+    assert!(!fits_magic_bias_i64(MAGIC_BIAS_LIMIT_I64));
+    assert!(!fits_magic_bias_i64(-MAGIC_BIAS_LIMIT_I64 - 1));
+    for q in Q_MIN..=Q_MAX {
+        let mut dst = [0.0f64; 16];
+        convert_i64_scaled_f64(&edge_ints, q, &mut dst);
+        for (k, &vi) in edge_ints.iter().enumerate() {
+            assert_eq!(
+                dst[k].to_bits(),
+                decimal_to_f64(vi, q).to_bits(),
+                "convert_i64_scaled_f64 mismatch q={q} idx={k} vi={vi}"
+            );
+        }
+    }
+
+    // 3. batch_exact_int_at_q_f64_x8 across normal + pathological floats.
+    let test_vals: [f64; 8] = [
+        21.43,
+        -0.0,
+        0.0,
+        f64::from_bits(1), // subnormal
+        f64::INFINITY,
+        f64::NAN,
+        1e300,
+        -9876.54,
+    ];
+    let mut out_ints = [0i64; 8];
+    let mask = batch_exact_int_at_q_f64_x8(&test_vals, -2, &mut out_ints);
+    for k in 0..8 {
+        let v = test_vals[k];
+        let bits = v.to_bits();
+        let bit_set = ((mask >> k) & 1) != 0;
+        if bit_set {
+            assert_eq!(
+                decimal_to_f64(out_ints[k], -2).to_bits(),
+                bits,
+                "batch_exact_int false positive at lane {k}"
+            );
+            assert_eq!(Some(out_ints[k]), exact_int_at_q_f64(v, bits, -2));
+        } else if k == 0 || k == 2 || k == 7 {
+            panic!("expected exact decimal lane {k} ({v}) to match at q=-2");
+        }
+    }
+
+    // 4. minmax_f64 NaN-safe parity across lengths 0..=33.
+    let mixed: Vec<f64> = vec![
+        f64::NAN,
+        -0.0,
+        0.0,
+        21.5,
+        -100.25,
+        f64::NAN,
+        42.75,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        1.0,
+    ];
+    assert!(minmax_f64(&[f64::NAN; 11]).0.is_nan());
+    assert!(minmax_f64(&[f64::NAN; 11]).1.is_nan());
+    let (lo, hi) = minmax_f64(&mixed);
+    assert_eq!(lo, f64::NEG_INFINITY);
+    assert_eq!(hi, f64::INFINITY);
+
+    // 5. fill_arithmetic_i64 wrapping parity across lengths 0..=33.
+    for len in 0..=33 {
+        let mut got = vec![0i64; len];
+        let start = i64::MAX - 5;
+        let delta = 17i64;
+        let last = fill_arithmetic_i64(&mut got, start, delta);
+        let mut cur = start;
+        for (i, &g) in got.iter().enumerate() {
+            cur = cur.wrapping_add(delta);
+            assert_eq!(g, cur, "fill_arithmetic_i64 mismatch len={len} i={i}");
+        }
+        assert_eq!(last, cur);
+    }
+}

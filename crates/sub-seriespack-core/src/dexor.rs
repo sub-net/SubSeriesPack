@@ -86,6 +86,117 @@ impl DeXorValueStateF64 {
         self.init_first(first_bits);
     }
 
+    /// Encodes a contiguous slice of `f64` values (after `first_bits`) into `out`.
+    ///
+    /// When `feature = "simd"` is enabled, pre-computes 8-wide exact `v_int` at `prev_q` in
+    /// AVX-512 / AVX2 to accelerate decimal block encoding while staying 100% wire-identical.
+    #[cfg(feature = "alloc")]
+    #[inline]
+    pub(crate) fn encode_block_slice<W: BitWriter>(
+        &mut self,
+        slice: &[f64],
+        out: &mut W,
+    ) -> Result<(), SeriesError> {
+        #[cfg(feature = "simd")]
+        {
+            let mut i = 0usize;
+            let n = slice.len();
+            let mut v_ints = [0i64; 8];
+            while i + 8 <= n {
+                if self.ex_run >= EX_BYPASS_THRESHOLD {
+                    for &v in &slice[i..i + 8] {
+                        self.encode_next(v, out)?;
+                    }
+                    i += 8;
+                    continue;
+                }
+                let q_batch = self.prev_q;
+                let chunk: [f64; 8] = [
+                    slice[i],
+                    slice[i + 1],
+                    slice[i + 2],
+                    slice[i + 3],
+                    slice[i + 4],
+                    slice[i + 5],
+                    slice[i + 6],
+                    slice[i + 7],
+                ];
+                let valid_mask =
+                    crate::simd::batch_exact_int_at_q_f64_x8(&chunk, q_batch, &mut v_ints);
+                for k in 0..8 {
+                    let v = chunk[k];
+                    if self.prev_q == q_batch && ((valid_mask >> k) & 1) != 0 {
+                        self.encode_next_precomputed(v, v_ints[k], out)?;
+                    } else {
+                        self.encode_next(v, out)?;
+                    }
+                }
+                i += 8;
+            }
+            for &v in &slice[i..] {
+                self.encode_next(v, out)?;
+            }
+            Ok(())
+        }
+        #[cfg(not(feature = "simd"))]
+        {
+            for &v in slice {
+                self.encode_next(v, out)?;
+            }
+            Ok(())
+        }
+    }
+
+    /// Fast encoder path when caller already proved `exact_int_at_q_f64(val, v_bits, self.prev_q) == Some(v_int)`.
+    #[cfg(all(feature = "alloc", feature = "simd"))]
+    #[inline]
+    fn encode_next_precomputed<W: BitWriter>(
+        &mut self,
+        val: f64,
+        v_int: i64,
+        out: &mut W,
+    ) -> Result<(), SeriesError> {
+        let v_bits = val.to_bits();
+        if v_bits == self.prev_bits {
+            return out.write_bits(0, 1);
+        }
+        if self.alpha_valid {
+            let d = self.prev_delta;
+            if let Some(beta) = v_int.checked_sub(self.prev_alpha_scaled) {
+                let sign_ok = if self.prev_alpha_sign > 0 {
+                    beta >= 0
+                } else if self.prev_alpha_sign < 0 {
+                    beta <= 0
+                } else {
+                    true
+                };
+                if sign_ok && beta.unsigned_abs() < (POW10_I64[d as usize] as u64) {
+                    let can_shrink = if d <= 1 {
+                        false
+                    } else if self.prev_int_valid && (self.prev_v_int ^ v_int) >= 0 {
+                        let step = if d == 2 {
+                            10i64
+                        } else {
+                            POW10_I64[(d - 2) as usize]
+                        };
+                        (v_int / step) == (self.prev_v_int / step)
+                    } else {
+                        false
+                    };
+                    if !can_shrink {
+                        write_header_and_suffix(0b10, 2, self.prev_alpha_sign, d, beta, out)?;
+                        self.prev_bits = v_bits;
+                        self.prev_v_int = v_int;
+                        self.prev_int_valid = true;
+                        self.ex_run = 0;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        self.encode_next_with_reuse(val, v_bits, Some(v_int), out)
+    }
+
     /// Encodes the next `f64` value into `out`.
     #[inline]
     pub fn encode_next<W: BitWriter>(&mut self, val: f64, out: &mut W) -> Result<(), SeriesError> {
@@ -153,6 +264,18 @@ impl DeXorValueStateF64 {
                 }
             }
         }
+
+        self.encode_next_with_reuse(val, v_bits, reuse_candidate, out)
+    }
+
+    #[inline]
+    fn encode_next_with_reuse<W: BitWriter>(
+        &mut self,
+        val: f64,
+        v_bits: u64,
+        reuse_candidate: Option<i64>,
+        out: &mut W,
+    ) -> Result<(), SeriesError> {
 
         let prev_hint = if self.prev_int_valid {
             Some(self.prev_v_int)
@@ -499,12 +622,31 @@ impl DeXorValueStateF64 {
         let mut c10_limit = 1u64;
         let mut c10_scale = 1.0f64;
 
+        // Under `feature = "simd"`, batch consecutive Case 10 values (never Case 0 repeats!)
+        // into a 16-lane stack buffer and convert with AVX-512 / AVX2 / NEON / WASM simd128.
+        #[cfg(feature = "simd")]
+        let mut batch_ints = [0i64; 16];
+        #[cfg(feature = "simd")]
+        let mut batch_len = 0usize;
+        #[cfg(feature = "simd")]
+        let mut batch_start = 1usize;
+
         let mut idx = 1usize;
         while idx < n {
             let peek = inp.peek_u64(c10_need_bits);
 
             // Case 0: exact bit repeat — burst-fill consecutive 0 bits with zero divisions!
             if (peek as i64) >= 0 {
+                #[cfg(feature = "simd")]
+                if batch_len > 0 {
+                    crate::simd::convert_i64_scaled_f64(
+                        &batch_ints[..batch_len],
+                        prev_q,
+                        &mut dst[batch_start..batch_start + batch_len],
+                    );
+                    last_val = dst[batch_start + batch_len - 1];
+                    batch_len = 0;
+                }
                 let avail = (inp.acc_bits() as usize).min(inp.bits_remaining() as usize);
                 let zeros = (peek.leading_zeros() as usize).min(n - idx).min(avail);
                 if zeros == 0 {
@@ -556,6 +698,35 @@ impl DeXorValueStateF64 {
                 if v_int.unsigned_abs() >= (F64_MAX_EXACT_INT as u64) {
                     return Err(SeriesError::CorruptedStream("DeXOR mantissa out of range"));
                 }
+                #[cfg(feature = "simd")]
+                {
+                    if crate::simd::fits_magic_bias_i64(v_int) {
+                        if batch_len == 0 {
+                            batch_start = idx;
+                        }
+                        batch_ints[batch_len] = v_int;
+                        batch_len += 1;
+                        idx += 1;
+                        if batch_len == 16 {
+                            crate::simd::convert_i64_scaled_f64(
+                                &batch_ints,
+                                prev_q,
+                                &mut dst[batch_start..batch_start + 16],
+                            );
+                            last_val = dst[batch_start + 15];
+                            batch_len = 0;
+                        }
+                        continue;
+                    }
+                    if batch_len > 0 {
+                        crate::simd::convert_i64_scaled_f64(
+                            &batch_ints[..batch_len],
+                            prev_q,
+                            &mut dst[batch_start..batch_start + batch_len],
+                        );
+                        batch_len = 0;
+                    }
+                }
                 let val = if prev_q < 0 {
                     (v_int as f64) / c10_scale
                 } else if prev_q > 0 {
@@ -569,7 +740,17 @@ impl DeXorValueStateF64 {
                 continue;
             }
 
-            // Cold transition cases (110 / 1110 / 1111): materialize prev_bits lazily.
+            // Cold transition cases (110 / 1110 / 1111): flush pending SIMD batch first.
+            #[cfg(feature = "simd")]
+            if batch_len > 0 {
+                crate::simd::convert_i64_scaled_f64(
+                    &batch_ints[..batch_len],
+                    prev_q,
+                    &mut dst[batch_start..batch_start + batch_len],
+                );
+                last_val = dst[batch_start + batch_len - 1];
+                batch_len = 0;
+            }
             let prev_bits = last_val.to_bits();
             let ones = (!peek).leading_zeros();
 
@@ -702,6 +883,15 @@ impl DeXorValueStateF64 {
                 dst[idx] = last_val;
                 idx += 1;
             }
+        }
+
+        #[cfg(feature = "simd")]
+        if batch_len > 0 {
+            crate::simd::convert_i64_scaled_f64(
+                &batch_ints[..batch_len],
+                prev_q,
+                &mut dst[batch_start..batch_start + batch_len],
+            );
         }
 
         inp.check_eof()

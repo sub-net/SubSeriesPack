@@ -70,6 +70,48 @@ pub struct ArchiveBitStats {
     pub total_bytes: u64,
 }
 
+/// Zero-copy descriptor of one independent `(block, channel)` DeXOR bitstream inside an `SSP1`
+/// archive, intended for GPU compute dispatch (`sub-seriespack-gpu`) and parallel decoders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockChannelSlice {
+    /// Zero-based block index within the archive.
+    pub block_index: u32,
+    /// Zero-based channel index within the block.
+    pub channel_index: u32,
+    /// Absolute byte offset from the start of the `SSP1` archive to the channel's DeXOR bitstream.
+    pub payload_byte_offset: u32,
+    /// Exact number of valid bits in this channel's DeXOR bitstream (`0` if `sample_count == 1`).
+    pub bit_len: u32,
+    /// Raw IEEE-754 bits of the block's first sample (`u64` for `F64`, zero-extended `u32` for `F32`).
+    pub first_value_bits: u64,
+    /// Starting sample index of this block (`0..total_samples`) within the channel output buffer.
+    pub out_sample_offset: u32,
+    /// Number of samples in this block (`>= 1`).
+    pub sample_count: u32,
+    /// Scalar representation (`ValueType::F64` or `ValueType::F32`).
+    pub value_type: ValueType,
+}
+
+/// Zero-copy descriptor of one independent block's Delta-of-Delta timestamp bitstream inside an
+/// `SSP1` archive, intended for GPU compute dispatch (`sub-seriespack-gpu`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockTsSlice {
+    /// Zero-based block index within the archive.
+    pub block_index: u32,
+    /// Absolute byte offset from the start of the `SSP1` archive to the DoD timestamp bitstream.
+    pub payload_byte_offset: u32,
+    /// Exact number of valid bits in the DoD bitstream (`0` if `sample_count <= 2`).
+    pub ts_bit_len: u32,
+    /// First timestamp of the block (`i64` UTC ms).
+    pub t0_ms: i64,
+    /// First wrapping delta `t1 - t0` (`0` if `sample_count == 1`).
+    pub dt0_ms: i64,
+    /// Starting sample index of this block (`0..total_samples`) in the timestamp output buffer.
+    pub out_sample_offset: u32,
+    /// Number of timestamps in this block (`>= 1`).
+    pub sample_count: u32,
+}
+
 /// Single-pass `SSP1` multi-block archive builder.
 #[derive(Debug, Clone)]
 pub struct BlockWriter {
@@ -472,16 +514,22 @@ fn encode_timestamps_into(
         0
     };
 
-    let mut t_min = t0;
-    let mut t_max = t0;
-    for &t in &ts[1..] {
-        if t < t_min {
-            t_min = t;
+    #[cfg(feature = "simd")]
+    let (t_min, t_max) = crate::simd::minmax_i64(ts);
+    #[cfg(not(feature = "simd"))]
+    let (t_min, t_max) = {
+        let mut lo = t0;
+        let mut hi = t0;
+        for &t in &ts[1..] {
+            if t < lo {
+                lo = t;
+            }
+            if t > hi {
+                hi = t;
+            }
         }
-        if t > t_max {
-            t_max = t;
-        }
-    }
+        (lo, hi)
+    };
 
     payload.extend_from_slice(&count.to_le_bytes());
     payload.extend_from_slice(&t0.to_le_bytes());
@@ -519,33 +567,37 @@ fn encode_f64_block_into(
         let first_bits = first_val.to_bits();
         payload.extend_from_slice(&first_bits.to_le_bytes());
 
-        let (mut vmin, mut vmax, mut has_valid) = if first_val.is_nan() {
-            (f64::NAN, f64::NAN, false)
-        } else {
-            (first_val, first_val, true)
+        #[cfg(feature = "simd")]
+        let (vmin, vmax) = crate::simd::minmax_f64(slice);
+        #[cfg(not(feature = "simd"))]
+        let (vmin, vmax) = {
+            let mut lo = f64::NAN;
+            let mut hi = f64::NAN;
+            let mut has_valid = false;
+            for &v in slice {
+                if !v.is_nan() {
+                    if !has_valid {
+                        lo = v;
+                        hi = v;
+                        has_valid = true;
+                    } else {
+                        if v < lo {
+                            lo = v;
+                        }
+                        if v > hi {
+                            hi = v;
+                        }
+                    }
+                }
+            }
+            (lo, hi)
         };
 
         bit_scratch.clear();
         if slice.len() > 1 {
             let mut state = DeXorValueStateF64::new();
             state.init_first_encoder(first_bits);
-            for &v in &slice[1..] {
-                if !v.is_nan() {
-                    if !has_valid {
-                        vmin = v;
-                        vmax = v;
-                        has_valid = true;
-                    } else {
-                        if v < vmin {
-                            vmin = v;
-                        }
-                        if v > vmax {
-                            vmax = v;
-                        }
-                    }
-                }
-                state.encode_next(v, bit_scratch)?;
-            }
+            state.encode_block_slice(&slice[1..], bit_scratch)?;
             bit_scratch.flush()?;
         }
         let ch_bit_len =
@@ -1392,10 +1444,189 @@ impl<'a> SspArchive<'a> {
         })
     }
 
+    /// Returns the raw underlying `SSP1` archive bytes.
+    #[inline]
+    pub const fn raw_bytes(&self) -> &'a [u8] {
+        self.data
+    }
+
     /// Returns the validated 40-byte archive header.
     #[inline]
     pub const fn header(&self) -> &SspHeader {
         &self.header
+    }
+
+    /// Extracts zero-copy per-`(block, channel)` DeXOR bitstream descriptors pointing directly
+    /// into [`Self::raw_bytes`] for GPU compute dispatch or custom parallel decoders.
+    pub fn channel_bitstream_slices(&self) -> Result<Vec<BlockChannelSlice>, SeriesError> {
+        let ch_count = self.header.channel_count as usize;
+        let first_width = self.header.value_type.byte_width();
+        let total_descs = self
+            .blocks
+            .len()
+            .checked_mul(ch_count)
+            .ok_or(SeriesError::Overflow)?;
+        let mut out = Vec::with_capacity(total_descs);
+        let mut sample_offset = 0u64;
+
+        for (b_idx, entry) in self.blocks.iter().enumerate() {
+            let block_start =
+                usize::try_from(entry.byte_offset).map_err(|_| SeriesError::Overflow)?;
+            let block_len = usize::try_from(entry.byte_len).map_err(|_| SeriesError::Overflow)?;
+            let block_end = block_start
+                .checked_add(block_len)
+                .ok_or(SeriesError::Overflow)?;
+            if block_end > self.data.len() || block_len < MIN_BLOCK_PAYLOAD_HEADER {
+                return Err(SeriesError::UnexpectedEof);
+            }
+            let block = &self.data[block_start..block_end];
+            let sample_count = u32::from_le_bytes([block[0], block[1], block[2], block[3]]);
+            if sample_count != entry.sample_count {
+                return Err(SeriesError::CorruptedStream("block sample_count mismatch"));
+            }
+            let ts_bit_len = u32::from_le_bytes([block[20], block[21], block[22], block[23]]);
+            let ts_byte_len = usize::try_from((ts_bit_len as u64).div_ceil(8))
+                .map_err(|_| SeriesError::Overflow)?;
+            let mut pos = MIN_BLOCK_PAYLOAD_HEADER
+                .checked_add(ts_byte_len)
+                .ok_or(SeriesError::Overflow)?;
+            if pos > block.len() {
+                return Err(SeriesError::UnexpectedEof);
+            }
+
+            let out_sample_offset =
+                u32::try_from(sample_offset).map_err(|_| SeriesError::Overflow)?;
+            let block_index = u32::try_from(b_idx).map_err(|_| SeriesError::Overflow)?;
+
+            for ch_idx in 0..ch_count {
+                let hdr_end = pos
+                    .checked_add(first_width)
+                    .and_then(|p| p.checked_add(4))
+                    .ok_or(SeriesError::Overflow)?;
+                if hdr_end > block.len() {
+                    return Err(SeriesError::UnexpectedEof);
+                }
+                let first_value_bits = match self.header.value_type {
+                    ValueType::F64 => u64::from_le_bytes([
+                        block[pos],
+                        block[pos + 1],
+                        block[pos + 2],
+                        block[pos + 3],
+                        block[pos + 4],
+                        block[pos + 5],
+                        block[pos + 6],
+                        block[pos + 7],
+                    ]),
+                    ValueType::F32 => u32::from_le_bytes([
+                        block[pos],
+                        block[pos + 1],
+                        block[pos + 2],
+                        block[pos + 3],
+                    ]) as u64,
+                };
+                let bit_len_pos = pos + first_width;
+                let bit_len = u32::from_le_bytes([
+                    block[bit_len_pos],
+                    block[bit_len_pos + 1],
+                    block[bit_len_pos + 2],
+                    block[bit_len_pos + 3],
+                ]);
+                let ch_byte_len = usize::try_from((bit_len as u64).div_ceil(8))
+                    .map_err(|_| SeriesError::Overflow)?;
+                let ch_end = hdr_end
+                    .checked_add(ch_byte_len)
+                    .ok_or(SeriesError::Overflow)?;
+                if ch_end > block.len() {
+                    return Err(SeriesError::UnexpectedEof);
+                }
+                let abs_byte_off = block_start
+                    .checked_add(hdr_end)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or(SeriesError::Overflow)?;
+                out.push(BlockChannelSlice {
+                    block_index,
+                    channel_index: ch_idx as u32,
+                    payload_byte_offset: abs_byte_off,
+                    bit_len,
+                    first_value_bits,
+                    out_sample_offset,
+                    sample_count,
+                    value_type: self.header.value_type,
+                });
+                pos = ch_end;
+            }
+            if pos != block.len() {
+                return Err(SeriesError::CorruptedStream("trailing bytes in block payload"));
+            }
+            sample_offset = sample_offset
+                .checked_add(sample_count as u64)
+                .ok_or(SeriesError::Overflow)?;
+        }
+
+        Ok(out)
+    }
+
+    /// Extracts zero-copy per-block Delta-of-Delta timestamp bitstream descriptors pointing
+    /// directly into [`Self::raw_bytes`] for GPU compute dispatch.
+    pub fn timestamp_bitstream_slices(&self) -> Result<Vec<BlockTsSlice>, SeriesError> {
+        let mut out = Vec::with_capacity(self.blocks.len());
+        let mut sample_offset = 0u64;
+
+        for (b_idx, entry) in self.blocks.iter().enumerate() {
+            let block_start =
+                usize::try_from(entry.byte_offset).map_err(|_| SeriesError::Overflow)?;
+            let block_len = usize::try_from(entry.byte_len).map_err(|_| SeriesError::Overflow)?;
+            let block_end = block_start
+                .checked_add(block_len)
+                .ok_or(SeriesError::Overflow)?;
+            if block_end > self.data.len() || block_len < MIN_BLOCK_PAYLOAD_HEADER {
+                return Err(SeriesError::UnexpectedEof);
+            }
+            let block = &self.data[block_start..block_end];
+            let sample_count = u32::from_le_bytes([block[0], block[1], block[2], block[3]]);
+            if sample_count != entry.sample_count {
+                return Err(SeriesError::CorruptedStream("block sample_count mismatch"));
+            }
+            let t0_ms = i64::from_le_bytes([
+                block[4], block[5], block[6], block[7], block[8], block[9], block[10], block[11],
+            ]);
+            let dt0_ms = i64::from_le_bytes([
+                block[12], block[13], block[14], block[15], block[16], block[17], block[18],
+                block[19],
+            ]);
+            let ts_bit_len = u32::from_le_bytes([block[20], block[21], block[22], block[23]]);
+            let ts_byte_len = usize::try_from((ts_bit_len as u64).div_ceil(8))
+                .map_err(|_| SeriesError::Overflow)?;
+            let ts_end = MIN_BLOCK_PAYLOAD_HEADER
+                .checked_add(ts_byte_len)
+                .ok_or(SeriesError::Overflow)?;
+            if ts_end > block.len() {
+                return Err(SeriesError::UnexpectedEof);
+            }
+
+            let abs_byte_off = block_start
+                .checked_add(MIN_BLOCK_PAYLOAD_HEADER)
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or(SeriesError::Overflow)?;
+            let out_sample_offset =
+                u32::try_from(sample_offset).map_err(|_| SeriesError::Overflow)?;
+            let block_index = u32::try_from(b_idx).map_err(|_| SeriesError::Overflow)?;
+
+            out.push(BlockTsSlice {
+                block_index,
+                payload_byte_offset: abs_byte_off,
+                ts_bit_len,
+                t0_ms,
+                dt0_ms,
+                out_sample_offset,
+                sample_count,
+            });
+            sample_offset = sample_offset
+                .checked_add(sample_count as u64)
+                .ok_or(SeriesError::Overflow)?;
+        }
+
+        Ok(out)
     }
 
     /// Returns the flat zero-overhead per-block directory metadata slice.
