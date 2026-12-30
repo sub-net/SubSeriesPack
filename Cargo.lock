@@ -88,25 +88,25 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "sub-seriespack-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sub-seriespack-core",
 ]
 
 [[package]]
 name = "sub-seriespack-core"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "sub-seriespack-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sub-seriespack-core",
 ]
 
 [[package]]
 name = "sub-seriespack-wasm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "js-sys",
  "sub-seriespack-core",

@@ -1,6 +1,6 @@
 # SubSeriesPack
 
-**SubSeriesPack** (`SSP1`) is a `#![no_std]` pure-Rust lossless streaming time-series codec combining **DeXOR** decimal-space XOR floating-point compression (`arxiv:2601.00695`) with Gorilla-style delta-of-delta UTC millisecond timestamps and a seekable block directory.
+**SubSeriesPack** (`SSP1`, `v0.2.0`) is a `#![no_std]` pure-Rust lossless streaming time-series codec combining **DeXOR** decimal-space XOR floating-point compression (`arxiv:2601.00695`) with Gorilla-style delta-of-delta UTC millisecond timestamps, a seekable block directory, and an opt-in zero-dependency `parallel` multi-core block engine.
 
 - **Canonical repository:** <https://git.exil.es/algo/SubSeriesPack>
 
@@ -11,18 +11,47 @@ Standard IEEE-754 binary XOR codecs (Gorilla, Chimp128) degrade on decimal senso
 SubSeriesPack implements **DeXOR** (*DeXOR: Enabling XOR in Decimal Space for Streaming Lossless Compression of Floating-point Data*, `arxiv:2601.00695`, 2026):
 
 - **Global-aligned decimal coordinate system:** extracts the longest common decimal prefix between consecutive readings and encodes only the scaled integer suffix with fixed bit widths, eliminating binary-decimal mantissa tail noise in strictly `O(1)` per-stream state.
-- **100% bit-exact IEEE-754 lossless:** every decimal step is verified against exact `to_bits()` reconstruction; high-precision non-decimal values, subnormals, `-0.0`, `±Infinity`, and canonical/payload `NaN` bit patterns fall back to an exponential-subtraction / binary-XOR exception handler.
-- **Delta-of-delta timestamps:** `i64` UTC epoch milliseconds cost `1 bit/timestamp` on constant-cadence telemetry and `<= 2.5 bits/timestamp` on jittered schedules with outage gaps.
-- **Seekable `SSP1` block archive:** fixed-count independently decodable blocks with a footer Block Directory (`t_first_ms`, `t_last_ms`, per-channel `v_min`/`v_max`, CRC-32C) allow `O(log B)` time-range queries and zero-decode min/max overview downsampling for multi-year browser charts.
+- **100% bit-exact IEEE-754 lossless:** every decimal step is verified against exact `to_bits()` reconstruction; high-precision non-decimal values, subnormals, `-0.0`, `±Infinity`, and canonical/payload `NaN` bit patterns fall back to an exponential-subtraction exception handler.
+- **Delta-of-delta timestamps:** `i64` UTC epoch milliseconds cost `~1.12 bits/timestamp` on constant-cadence telemetry and `~2.01 bits/timestamp` on jittered schedules with outage gaps.
+- **Seekable `SSP1` block archive:** fixed-count independently decodable blocks with a footer Block Directory (`t_first_ms`, `t_last_ms`, per-channel `v_min`/`v_max`, CRC-32C) allow `O(log B)` time-range queries (`0.27 ms` for a 7-day slice from a 1-year archive) and zero-decode min/max overview downsampling (`0.0125 ms` for 512 bins).
 
 The core codec is original `#![no_std]`, `#![forbid(unsafe_code)]` Rust with zero external compression crates.
 
+## Benchmarks (`v0.2.0`, `linux-amd64` CI)
+
+Measured in release mode on the `linux-amd64` CI runner via `crates/sub-seriespack-bench` (`100%` IEEE-754 `to_bits()` lossless verified for every codec on identical column-major `f64` arrays; `MB/s` computed over raw `f64` value bytes):
+
+### Head-to-Head Values-Only Compression & Throughput
+
+| Profile | Metric | **SSP1 1-Core** | **SSP1 `parallel`** | `pco-default` | `alp+for` | `chimp128` | `gorilla` | `zstd-19` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **`synthetic_1y_env_4ch`** (`525,600 × 4 ch`) | b/val (geo / comb) | **4.89 / 5.39** | **4.89 / 5.39** | 2.86 / 3.04 | 7.67 / 8.00 | 13.31 / 13.62 | 33.41 / 37.62 | 4.33 / 4.94 |
+| | Encode MB/s | **238.9** | **2,462.6** | 140.5 | 285.9 | 611.5 | 352.3 | 1.7 |
+| | Decode MB/s | **373.1** *(stream **517.4**)* | **2,078.9** | 661.7 | 1,276.2 | 684.1 | 413.0 | 1,067.3 |
+| **`noisy_decimal_dp6`** (`262,144 × 4 ch`) | b/val (geo / comb) | **15.83 / 15.98** | **15.83 / 15.98** | 11.58 / 11.77 | 14.41 / 14.49 | 33.05 / 33.68 | 57.41 / 57.60 | 19.16 / 19.33 |
+| | Encode MB/s | **162.8** | **1,324.5** | 83.8 | 252.6 | 344.7 | 496.8 | 2.7 |
+| | Decode MB/s | **450.5** | **1,846.8** | 679.5 | 1,299.1 | 444.7 | 391.8 | 492.4 |
+| **`multiscale_var_q`** (`262,144 × 4 ch`) | b/val (geo / comb) | **18.49 / 19.27** | **18.49 / 19.27** | 18.17 / 19.31 | 32.63 / 32.78 | 38.16 / 38.31 | 64.57 / 64.57 | 16.43 / 16.89 |
+| | Encode MB/s | **106.7** | **1,056.8** | 53.6 | 198.3 | 344.5 | 694.5 | 2.3 |
+| | Decode MB/s | **326.4** | **1,482.5** | 471.8 | 1,019.4 | 431.1 | 480.7 | 507.6 |
+| **`high_precision_dp16`** (`262,144 × 4 ch`) | b/val (geo / comb) | 57.64 / 57.65 | 57.64 / 57.65 | 35.59 / 36.62 | 55.25 / 55.47 | 45.30 / 45.43 | 46.96 / 47.24 | 42.71 / 43.96 |
+| | Encode MB/s | **248.6** *(stream **341.5**)* | **1,547.4** | 155.8 | 153.6 | 396.0 | 529.2 | 3.8 |
+| | Decode MB/s | **312.4** *(stream **379.4**)* | **1,452.1** | 1,146.3 | 949.7 | 547.6 | 442.3 | 453.4 |
+
+### Random-Seek Latency (7-Day / `10,080`-Point Slice from 1-Year `synthetic_1y_env_4ch`)
+
+| Operation | Latency (ms) | Speedup vs Non-Seekable Codecs |
+|---|---:|---|
+| **SSP1 512-bin 1-year overview** (zero-decode block index) | **`0.0125 ms`** | **268×–637× faster** than every competitor |
+| **SSP1 7-day ch0 seek** (warm / open+seek, `O(log B)`) | **`0.2663 ms`** / **`0.2924 ms`** | **12.6×** vs `alp+for` (`3.35 ms`), **24×** vs `pco-default` (`6.49 ms`), **29×** vs `chimp128` (`7.84 ms`), **30×** vs `gorilla` (`7.96 ms`) |
+
 ## Crates
 
-- **`sub-seriespack-core`** (`sub_seriespack_core`): `#![no_std]`, `#![forbid(unsafe_code)]`. Compiles with **zero heap allocation (`--no-default-features`)** for bare-metal microcontrollers (ESP32, ARM Cortex-M, RISC-V) using `<= 128 bytes` of SRAM per stream. The default `alloc` feature adds the seekable `SSP1` multi-channel archive, `O(log B)` range queries, and min/max envelope rollups.
-- **`sub-seriespack-cli`** (`sub-seriespack`): command-line tool (`pack`, `unpack`, `query`, `info`, `verify`, `measure`) with CSV/JSONL I/O and a deterministic 1-year 4-channel environmental telemetry benchmark.
+- **`sub-seriespack-core`** (`sub_seriespack_core`): `#![no_std]`, `#![forbid(unsafe_code)]`. Compiles with **zero heap allocation (`--no-default-features`)** for bare-metal microcontrollers (ESP32, ARM Cortex-M, RISC-V) using `<= 128 bytes` of SRAM per stream. Default `alloc` adds the seekable `SSP1` multi-channel archive, `O(log B)` range queries, and min/max envelope rollups. Opt-in `parallel` (`features = ["parallel"]`) adds zero-dependency `std::thread::scope` multi-core block encode/decode.
+- **`sub-seriespack-cli`** (`sub-seriespack`): command-line tool (`pack`, `unpack`, `query`, `info`, `verify`, `measure`, `measure --suite`) with CSV/JSONL I/O and 4 deterministic SI telemetry benchmark profiles.
 - **`sub-seriespack-ffi`** (`libsub_seriespack`): panic-safe C99 FFI (`cdylib` + `staticlib` + `rlib`) shipping `include/sub_seriespack.h`, ELF SONAME `libsub_seriespack.so.0`, and `sub-seriespack.pc` — exposing both heap-free fixed-buffer streaming and `SSP1` archive APIs.
 - **`sub-seriespack-wasm`** (`sub_seriespack_wasm`): `#![forbid(unsafe_code)]` `wasm-bindgen` encoder, range decoder, and min/max overview decoder for `wasm32-unknown-unknown`.
+- **`crates/sub-seriespack-bench`** (`publish = false`, excluded from root workspace): standalone head-to-head competitor benchmark harness (`pco`, `alp`, `chimp128`, `gorilla`, `zstd`, `shuffle+zstd`, `lz4`, `shuffle+lz4`, `snappy`).
 
 ## Zero-`alloc` Microcontroller Usage (`#![no_std]`)
 
@@ -50,7 +79,7 @@ while let Some((ts_ms, temp_c)) = dec.next(&mut reader)? {
 }
 ```
 
-## Seekable `SSP1` Archive (`alloc`)
+## Seekable `SSP1` Archive (`alloc` & Opt-In `parallel`)
 
 ```rust
 use sub_seriespack_core::{pack_f64, SspArchive, DEFAULT_BLOCK_SAMPLES};
@@ -65,6 +94,17 @@ archive.verify()?;
 
 let window = archive.decode_range_f64(1_735_689_660_000, 1_735_689_720_000)?;
 let overview = archive.decode_minmax_bins(1_735_689_600_000, 1_735_689_720_000, 0, 512)?;
+```
+
+For multi-core host ingestion and analytics, enable `features = ["parallel"]` (zero external dependencies, `#![forbid(unsafe_code)]`, byte-for-byte identical output to serial `SSP1`):
+
+```rust
+use sub_seriespack_core::{pack_f64_parallel, SspArchive, DEFAULT_BLOCK_SAMPLES};
+
+let ssp = pack_f64_parallel(&timestamps, &[&temp_c, &rh_pct], DEFAULT_BLOCK_SAMPLES)?;
+let archive = SspArchive::open(&ssp)?;
+let full = archive.decode_all_f64_parallel()?;
+let window = archive.decode_range_f64_parallel(t_start_ms, t_end_ms)?;
 ```
 
 ## Wire Format (`SSP1`)
@@ -119,12 +159,16 @@ sub-seriespack query telemetry.ssp 1735689600000 1767225600000 --minmax-bins 512
 sub-seriespack unpack telemetry.ssp restored.csv
 sub-seriespack verify telemetry.ssp
 
-# Run the built-in 1-year (525,600 samples) 4-channel environmental telemetry benchmark
-sub-seriespack measure
-sub-seriespack measure --samples 16384   # fast smoke run
+# Built-in 1-year environmental benchmark and 4-profile stress suite
+sub-seriespack measure --check-gates
+sub-seriespack measure --suite
+sub-seriespack measure --suite --samples 16384 --no-zstd   # fast smoke run
+
+# Standalone head-to-head competitor benchmark harness
+cargo run --manifest-path crates/sub-seriespack-bench/Cargo.toml --locked --release
 ```
 
-`measure` benchmarks a deterministic 4-channel decimal environmental sensor trace (air temperature `°C`, relative humidity `%`, `pH`, electrical conductivity `mS/cm`) and reports per-channel and geometric-mean `bits/value`, exact and jittered `bits/timestamp`, Gorilla binary-XOR and `zstd -19` baselines, single-core encode/decode `MB/s`, and 7-day range query latency.
+`measure --suite` benchmarks 4 deterministic SI telemetry profiles (`synthetic_1y_env_4ch`, `noisy_decimal_dp6`, `multiscale_var_q`, `high_precision_dp16`) reporting per-channel and geometric-mean `bits/value`, exact and jittered `bits/timestamp`, Gorilla binary-XOR and `zstd -19` baselines, full and warm encode/decode `MB/s`, 7-day range query latency, and 512-bin overview latency.
 
 ## C99 FFI
 
@@ -185,7 +229,7 @@ cargo check --locked --no-default-features -p sub-seriespack-core --target x86_6
 # WebAssembly target check
 cargo check --locked -p sub-seriespack-wasm --target wasm32-unknown-unknown
 
-# Workspace lint and tests
+# Workspace lint and tests (including opt-in `parallel` feature)
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo test --locked --workspace --all-features --no-fail-fast
 ```
