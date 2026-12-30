@@ -15,7 +15,7 @@ exclude = [
 version = "0.2.0"
 edition = "2021"
 rust-version = "1.87"
-license = "MIT"
+license-file = "LICENSE"
 repository = "https://git.exil.es/algo/SubSeriesPack"
 authors = ["Sub-Net e.U. <info@sub-net.at>", "SubSeriesPack contributors"]
 

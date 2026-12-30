@@ -3,6 +3,7 @@
 **SubSeriesPack** (`SSP1`, `v0.2.0`) is a `#![no_std]` pure-Rust lossless streaming time-series codec combining **DeXOR** decimal-space XOR floating-point compression (`arxiv:2601.00695`) with Gorilla-style delta-of-delta UTC millisecond timestamps, a seekable block directory, and an opt-in zero-dependency `parallel` multi-core block engine.
 
 - **Canonical repository:** <https://git.exil.es/algo/SubSeriesPack>
+- **GitHub mirror:** <https://github.com/sub-net/SubSeriesPack> · **All Sub-Net OSS:** <https://github.com/sub-net>
 
 ## Why DeXOR?
 
@@ -236,4 +237,4 @@ cargo test --locked --workspace --all-features --no-fail-fast
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT-NC — see [LICENSE](LICENSE).
