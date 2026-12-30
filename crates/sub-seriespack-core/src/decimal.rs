@@ -448,8 +448,29 @@ pub fn find_tail_f32(v: f32, v_bits: u32, q_hint: i8) -> Option<(i8, i64)> {
     None
 }
 
+/// Returns the smallest `d in 0..=max_d` such that `mag < 10^d` via branchless-friendly
+/// binary search over `POW10_I64` (zero divisions).
+#[inline(always)]
+fn decimal_digits_u64(mag: u64, max_d: u8) -> u8 {
+    if mag == 0 {
+        return 0;
+    }
+    let mut lo = 1u8;
+    let mut hi = max_d + 1;
+    while lo < hi {
+        let mid = (lo + hi) >> 1;
+        if mag < (POW10_I64[mid as usize] as u64) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    lo
+}
+
 /// Computes the minimal suffix width `delta in 0..=MAX_DELTA_F64` using an optional cached
-/// `prev_v_int` (at the same `q`) to avoid re-scaling `prev_bits` on the hot path.
+/// `prev_v_int` (at the same `q`) and binary-search `POW10_I64` lower-bound estimation
+/// (replacing per-digit signed divisions).
 #[inline]
 pub fn find_min_delta_f64(
     prev_bits: u64,
@@ -471,22 +492,21 @@ pub fn find_min_delta_f64(
 
     let start_delta: u8 = if let Some(prev_int) = prev_int_opt {
         if (prev_int ^ v_int) >= 0 {
-            let mut p = prev_int;
-            let mut c = v_int;
-            let mut d = 0u8;
-            while p != c && d < MAX_DELTA_F64 {
-                p /= 10;
-                c /= 10;
-                d += 1;
+            let diff = prev_int.abs_diff(v_int);
+            let mut d = decimal_digits_u64(diff, MAX_DELTA_F64);
+            if d < MAX_DELTA_F64 {
+                let step = POW10_I64[d as usize];
+                let mut p = prev_int / step;
+                let mut c = v_int / step;
+                while p != c && d < MAX_DELTA_F64 {
+                    p /= 10;
+                    c /= 10;
+                    d += 1;
+                }
             }
             d
         } else {
-            let mag = v_int.unsigned_abs();
-            let mut d = 0u8;
-            while d <= MAX_DELTA_F64 && mag >= (POW10_I64[d as usize] as u64) {
-                d += 1;
-            }
-            d
+            decimal_digits_u64(v_int.unsigned_abs(), MAX_DELTA_F64)
         }
     } else {
         0
@@ -534,22 +554,21 @@ pub fn find_min_delta_f32(
 
     let start_delta: u8 = if let Some(prev_int) = prev_int_opt {
         if (prev_int ^ v_int) >= 0 {
-            let mut p = prev_int;
-            let mut c = v_int;
-            let mut d = 0u8;
-            while p != c && d < MAX_DELTA_F32 {
-                p /= 10;
-                c /= 10;
-                d += 1;
+            let diff = prev_int.abs_diff(v_int);
+            let mut d = decimal_digits_u64(diff, MAX_DELTA_F32);
+            if d < MAX_DELTA_F32 {
+                let step = POW10_I64[d as usize];
+                let mut p = prev_int / step;
+                let mut c = v_int / step;
+                while p != c && d < MAX_DELTA_F32 {
+                    p /= 10;
+                    c /= 10;
+                    d += 1;
+                }
             }
             d
         } else {
-            let mag = v_int.unsigned_abs();
-            let mut d = 0u8;
-            while d <= MAX_DELTA_F32 && mag >= (POW10_I64[d as usize] as u64) {
-                d += 1;
-            }
-            d
+            decimal_digits_u64(v_int.unsigned_abs(), MAX_DELTA_F32)
         }
     } else {
         0

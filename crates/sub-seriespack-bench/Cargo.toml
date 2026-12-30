@@ -19,7 +19,7 @@ alp = "0.0.6"
 lz4_flex = "1.0.1"
 pco = "1.1.0"
 snap = "1.1.2"
-sub-seriespack-core = { path = "../sub-seriespack-core" }
+sub-seriespack-core = { path = "../sub-seriespack-core", features = ["alloc", "parallel"] }
 zstd = "0.14.6"
 
 [profile.release]

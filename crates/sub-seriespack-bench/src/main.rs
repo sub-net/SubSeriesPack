@@ -17,7 +17,7 @@ use std::io::{self, Write};
 use std::process;
 use std::time::Instant;
 
-use sub_seriespack_core::{pack_f64, SspArchive, DEFAULT_BLOCK_SAMPLES};
+use sub_seriespack_core::{pack_f64, pack_f64_parallel, SspArchive, DEFAULT_BLOCK_SAMPLES};
 
 use codecs::{all_column_codecs, ValueCodec};
 use synth::{
@@ -201,15 +201,28 @@ fn bench_profile(
     let raw_value_bytes = total_values * 8;
     let ch_slices: Vec<&[f64]> = trace.channels.iter().map(Vec::as_slice).collect();
 
-    let mut rows = Vec::with_capacity(codecs.len() + 2);
+    let mut rows = Vec::with_capacity(codecs.len() + 3);
 
-    // 1. SubSeriesPack SSP1 (values-only bit rate + full open+decode & warm decode MB/s).
+    // 1. SubSeriesPack SSP1 (single-core warm/full + zero-dep multi-core parallel).
     let ssp_bytes =
         pack_f64(&trace.exact_timestamps_ms, &ch_slices, block_samples).map_err(|e| e.to_string())?;
+    let ssp_par_bytes = pack_f64_parallel(&trace.exact_timestamps_ms, &ch_slices, block_samples)
+        .map_err(|e| e.to_string())?;
+    if ssp_par_bytes != ssp_bytes {
+        return Err("SubSeriesPack (SSP1 parallel): packed bytes differ from serial pack_f64".into());
+    }
     let ssp_arch = SspArchive::open(&ssp_bytes).map_err(|e| e.to_string())?;
     ssp_arch.verify().map_err(|e| e.to_string())?;
     let ssp_decoded = ssp_arch.decode_all_f64().map_err(|e| e.to_string())?;
     verify_channels_bit_exact("SubSeriesPack (SSP1)", &trace.channels, &ssp_decoded.channels)?;
+    let ssp_par_decoded = ssp_arch
+        .decode_all_f64_parallel()
+        .map_err(|e| e.to_string())?;
+    verify_channels_bit_exact(
+        "SubSeriesPack (SSP1 parallel)",
+        &trace.channels,
+        &ssp_par_decoded.channels,
+    )?;
 
     // Exact per-channel value bits/value via single-channel SSP1 bit_stats.
     let mut ssp_ch_bpv = Vec::with_capacity(n_ch);
@@ -237,7 +250,27 @@ fn bench_profile(
         let d = ssp_arch.decode_all_f64().expect("ssp warm decode");
         black_box(d.timestamps.len());
     });
+    let ssp_par_enc_ms = median_ms(warmup, rounds, || {
+        let b = pack_f64_parallel(&trace.exact_timestamps_ms, &ch_slices, block_samples)
+            .expect("ssp parallel pack");
+        black_box(b.len());
+    });
+    let ssp_par_dec_ms = median_ms(warmup, rounds, || {
+        let d = ssp_arch
+            .decode_all_f64_parallel()
+            .expect("ssp parallel decode");
+        black_box(d.timestamps.len());
+    });
 
+    rows.push(RowResult {
+        codec: "SubSeriesPack (SSP1 parallel)",
+        bpv_geomean: ssp_bpv_geo,
+        bpv_combined: ssp_bpv_comb,
+        ratio: 64.0 / ssp_bpv_comb,
+        encode_mb_s: (raw_value_bytes as f64) / (ssp_par_enc_ms * 1_000.0),
+        decode_mb_s: (raw_value_bytes as f64) / (ssp_par_dec_ms * 1_000.0),
+        bit_exact: true,
+    });
     rows.push(RowResult {
         codec: "SubSeriesPack (SSP1 values, warm)",
         bpv_geomean: ssp_bpv_geo,

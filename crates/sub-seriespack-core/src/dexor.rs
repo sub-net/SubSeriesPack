@@ -8,9 +8,6 @@
 //! - `1111` (4b): Exception Handler (adaptive Exponential Subtraction, guarantees 100% bit-exact lossless round-trip for every IEEE-754 bit pattern including `-0.0`, subnormals, infinities, and payload NaNs).
 
 #[cfg(feature = "alloc")]
-use alloc::vec::Vec;
-
-#[cfg(feature = "alloc")]
 use crate::bits::SliceBitReader;
 use crate::bits::{BitReader, BitWriter};
 #[cfg(feature = "alloc")]
@@ -28,6 +25,9 @@ const EX_MAX_EL_F64: u8 = 12;
 const EX_MAX_EL_F32: u8 = 9;
 const NEG_ZERO_F64_BITS: u64 = 0x8000_0000_0000_0000;
 const NEG_ZERO_F32_BITS: u32 = 0x8000_0000;
+/// Consecutive exceptions before bypassing decimal tail search (probing 1 in 16 samples).
+const EX_BYPASS_THRESHOLD: u8 = 8;
+const EX_BYPASS_PROBE_LIMIT: u8 = EX_BYPASS_THRESHOLD + 16;
 
 /// Stateful `O(1)` DeXOR value encoder/decoder state for `f64` (32 bytes, zero heap).
 #[derive(Debug, Clone, Copy)]
@@ -42,6 +42,7 @@ pub struct DeXorValueStateF64 {
     prev_int_valid: bool,
     ex_el: u8,
     ex_streak: u8,
+    ex_run: u8,
 }
 
 impl DeXorValueStateF64 {
@@ -59,6 +60,7 @@ impl DeXorValueStateF64 {
             prev_int_valid: false,
             ex_el: 1,
             ex_streak: 0,
+            ex_run: 0,
         }
     }
 
@@ -75,6 +77,7 @@ impl DeXorValueStateF64 {
         self.prev_int_valid = false;
         self.ex_el = 1;
         self.ex_streak = 0;
+        self.ex_run = 0;
     }
 
     /// Seeds the encoder state with the first value (`prev_q` starts at `0` matching decoder).
@@ -98,16 +101,22 @@ impl DeXorValueStateF64 {
             return self.encode_exception(v_bits, out);
         }
 
+        // Fast bypass for sustained high-precision (dp=16) exception runs: after 8 consecutive
+        // exceptions, route directly to `encode_exception` and probe 1 in 16 samples to re-enter
+        // decimal mode cleanly without wasting float scaling/tail searches.
+        if self.ex_run >= EX_BYPASS_THRESHOLD {
+            if self.ex_run < EX_BYPASS_PROBE_LIMIT {
+                self.ex_run += 1;
+                return self.encode_exception_bypass(v_bits, out);
+            }
+            self.ex_run = EX_BYPASS_THRESHOLD;
+        }
+
         // Try reusing prev_q first (avoids .x0 scale thrashing and enables the Case 10 fast path).
         let reuse_candidate = exact_int_at_q_f64(val, v_bits, self.prev_q);
 
         // Fast path: emit Case 10 directly when v_int fits (prev_q, prev_delta, prev_alpha)
         // and cannot profitably shrink delta.
-        // - For d <= 1: no smaller non-repeat delta exists.
-        // - For d == 2: shrink back to d == 1 after decade crossings (21.50 -> 21.51) if
-        //   v_int / 10 == prev_v_int / 10; otherwise emit Case 10 immediately.
-        // - For d >= 3: only shrink when cand_d <= d - 2 (saves >= 6-7 bits, beating the
-        //   +5 bit Case 110 header immediately without d <-> d-1 thrashing on noisy streams).
         if self.alpha_valid {
             if let Some(v_int) = reuse_candidate {
                 let d = self.prev_delta;
@@ -137,6 +146,7 @@ impl DeXorValueStateF64 {
                             self.prev_bits = v_bits;
                             self.prev_v_int = v_int;
                             self.prev_int_valid = true;
+                            self.ex_run = 0;
                             return Ok(());
                         }
                     }
@@ -150,7 +160,7 @@ impl DeXorValueStateF64 {
             None
         };
 
-        // Evaluate reusing prev_q (Case 10 / 110) vs switching to minimal tail q_min (Case 1110).
+        // Evaluate reusing prev_q (Case 10 / 110) vs switching to a coarser/finer tail q (Case 1110).
         let reuse_opt = reuse_candidate.and_then(|v_int| {
             find_min_delta_f64(self.prev_bits, prev_hint, v_int, self.prev_q).map(
                 |(delta, alpha_sign, alpha_scaled, beta)| {
@@ -165,14 +175,30 @@ impl DeXorValueStateF64 {
             )
         });
 
-        // Only search for a different q if prev_q didn't match OR prev_q might be overly fine.
-        let search_new_q = match reuse_candidate {
-            None => true,
-            Some(v_int) => v_int % 100 == 0,
-        };
-
-        let new_q_opt = if search_new_q {
-            find_tail_f64(val, v_bits, self.prev_q).and_then(|(q_new, v_int)| {
+        // If `reuse_candidate` succeeded and `v_int` has >= 2 trailing decimal zeros, strip
+        // trailing zeros purely in integer arithmetic instead of re-running float `find_tail_f64`.
+        let new_q_opt = match reuse_candidate {
+            Some(v_int) if v_int != 0 && v_int % 100 == 0 => {
+                let mut q_new = self.prev_q;
+                let mut m = v_int;
+                while q_new < Q_MAX && m % 10 == 0 {
+                    m /= 10;
+                    q_new += 1;
+                }
+                if q_new != self.prev_q && decimal_to_f64(m, q_new).to_bits() == v_bits {
+                    find_min_delta_f64(self.prev_bits, None, m, q_new).map(
+                        |(delta, alpha_sign, alpha_scaled, beta)| {
+                            let sign_b = u8::from(alpha_sign == 0 && delta > 0);
+                            let cost = 13 + sign_b + L_BAR[delta as usize];
+                            (cost, q_new, delta, alpha_sign, alpha_scaled, beta, m)
+                        },
+                    )
+                } else {
+                    None
+                }
+            }
+            Some(_) => None,
+            None => find_tail_f64(val, v_bits, self.prev_q).and_then(|(q_new, v_int)| {
                 if q_new == self.prev_q {
                     return None;
                 }
@@ -183,9 +209,7 @@ impl DeXorValueStateF64 {
                         (cost, q_new, delta, alpha_sign, alpha_scaled, beta, v_int)
                     },
                 )
-            })
-        } else {
-            None
+            }),
         };
 
         match (reuse_opt, new_q_opt) {
@@ -204,6 +228,7 @@ impl DeXorValueStateF64 {
                 self.prev_alpha_sign = alpha_sign;
                 self.prev_alpha_scaled = alpha_scaled;
                 self.alpha_valid = true;
+                self.ex_run = 0;
                 return Ok(());
             }
             (Some(r), None) => {
@@ -221,6 +246,7 @@ impl DeXorValueStateF64 {
                 self.prev_alpha_sign = alpha_sign;
                 self.prev_alpha_scaled = alpha_scaled;
                 self.alpha_valid = true;
+                self.ex_run = 0;
                 return Ok(());
             }
             (_, Some(n)) => {
@@ -236,6 +262,7 @@ impl DeXorValueStateF64 {
                 self.prev_alpha_sign = alpha_sign;
                 self.prev_alpha_scaled = alpha_scaled;
                 self.alpha_valid = true;
+                self.ex_run = 0;
                 return Ok(());
             }
             (None, None) => {}
@@ -251,6 +278,18 @@ impl DeXorValueStateF64 {
         v_bits: u64,
         out: &mut W,
     ) -> Result<(), SeriesError> {
+        if self.ex_run < EX_BYPASS_THRESHOLD {
+            self.ex_run += 1;
+        }
+        self.encode_exception_bypass(v_bits, out)
+    }
+
+    #[inline(always)]
+    fn encode_exception_bypass<W: BitWriter>(
+        &mut self,
+        v_bits: u64,
+        out: &mut W,
+    ) -> Result<(), SeriesError> {
         let prev_exp = ((self.prev_bits >> 52) & 0x7FF) as i32;
         let cur_exp = ((v_bits >> 52) & 0x7FF) as i32;
         let es = cur_exp - prev_exp;
@@ -262,7 +301,6 @@ impl DeXorValueStateF64 {
             let code = (es + limit) as u64;
             let sign = (v_bits >> 63) & 1;
             let frac = v_bits & 0x000F_FFFF_FFFF_FFFF;
-            // Fuse 4-bit tag + el-bit code + 1-bit sign (total 6..=17 bits) + 52-bit frac.
             let prefix = (0b1111u64 << (el + 1)) | (code << 1) | sign;
             out.write_bits(prefix, el + 5)?;
             out.write_bits(frac, 52)?;
@@ -425,22 +463,27 @@ impl DeXorValueStateF64 {
         Ok(f64::from_bits(v_bits))
     }
 
-    /// High-throughput zero-copy block decoder for `f64` channels using 56-bit peek/dispatch
-    /// and batched `[i64; 16]` SIMD-auto-vectorizable `v_int -> f64` conversion.
+    /// High-throughput zero-copy block decoder writing directly into pre-sized `dst[..n]`.
+    ///
+    /// Uses lazy adaptive-width `peek_u64` (refilling only when `acc_bits < case10_bits.max(13)`),
+    /// burst `leading_zeros()` repeat fills (zero re-division on Case `0`), hoisted `POW10_F64`
+    /// scaling, and direct slice stores so OoO execution pipelines consecutive `divsd` instructions.
     #[cfg(feature = "alloc")]
-    pub(crate) fn decode_block_into(
+    pub(crate) fn decode_block_into_slice(
         first_bits: u64,
-        n: usize,
         inp: &mut SliceBitReader<'_>,
-        out: &mut Vec<f64>,
+        dst: &mut [f64],
     ) -> Result<(), SeriesError> {
-        out.push(f64::from_bits(first_bits));
-        if n <= 1 {
+        let n = dst.len();
+        if n == 0 {
+            return Ok(());
+        }
+        let mut last_val = f64::from_bits(first_bits);
+        dst[0] = last_val;
+        if n == 1 {
             return Ok(());
         }
 
-        let mut prev_bits = first_bits;
-        let mut prev_v_int = 0i64;
         let mut prev_alpha_sign = 0i8;
         let mut prev_alpha_scaled = 0i64;
         let mut prev_q = 0i8;
@@ -449,91 +492,86 @@ impl DeXorValueStateF64 {
         let mut ex_el = 1u8;
         let mut ex_streak = 0u8;
 
-        let mut batch_ints = [0i64; 16];
-        let mut batch_len = 0usize;
+        // Hoisted Case-10 parameters updated only when (prev_q, prev_delta, prev_alpha_sign) change.
+        let mut c10_width = 0u8;
+        let mut c10_total_bits = 2u8;
+        let mut c10_need_bits = 13u8;
+        let mut c10_limit = 1u64;
+        let mut c10_scale = 1.0f64;
 
-        for _ in 1..n {
-            let peek = inp.peek_u64(53);
-            let ones = (!peek).leading_zeros();
+        let mut idx = 1usize;
+        while idx < n {
+            let peek = inp.peek_u64(c10_need_bits);
 
-            if ones == 0 {
-                // Case 0: exact repeat (1 bit).
-                inp.consume(1)?;
-                if alpha_valid {
-                    batch_ints[batch_len] = prev_v_int;
-                    batch_len += 1;
-                    if batch_len == 16 {
-                        flush_batch_f64(&batch_ints, 16, prev_q, out);
-                        batch_len = 0;
-                    }
-                } else {
-                    out.push(f64::from_bits(prev_bits));
+            // Case 0: exact bit repeat — burst-fill consecutive 0 bits with zero divisions!
+            if (peek as i64) >= 0 {
+                let avail = (inp.acc_bits() as usize).min(inp.bits_remaining() as usize);
+                let zeros = (peek.leading_zeros() as usize).min(n - idx).min(avail);
+                if zeros == 0 {
+                    return Err(SeriesError::UnexpectedEof);
                 }
+                if zeros == 64 {
+                    inp.consume(64)?;
+                } else {
+                    inp.consume_buffered(zeros as u8);
+                }
+                dst[idx..idx + zeros].fill(last_val);
+                idx += zeros;
                 continue;
             }
 
-            if ones == 1 {
-                // Case 10: reuse (prev_q, prev_delta, prev_alpha) — decoded in 1 peek + integer add.
+            // Case 10: reuse (prev_q, prev_delta, prev_alpha) — bit 63 == 1, bit 62 == 0.
+            if (peek & 0x4000_0000_0000_0000) == 0 {
                 if !alpha_valid {
                     return Err(SeriesError::CorruptedStream(
                         "DeXOR case 10 without valid cached prefix",
                     ));
                 }
+                inp.consume(c10_total_bits)?;
                 let beta = if prev_delta == 0 {
-                    inp.consume(2)?;
                     0i64
+                } else if prev_alpha_sign == 0 {
+                    let neg = ((peek >> 61) & 1) != 0;
+                    let mag = (peek << 3) >> (64 - c10_width);
+                    if mag >= c10_limit {
+                        return Err(SeriesError::CorruptedStream(
+                            "DeXOR suffix exceeds 10^delta",
+                        ));
+                    }
+                    if neg { -(mag as i64) } else { mag as i64 }
                 } else {
-                    let width = L_BAR[prev_delta as usize];
-                    let limit = POW10_I64[prev_delta as usize] as u64;
-                    if prev_alpha_sign == 0 {
-                        inp.consume(width + 3)?;
-                        let neg = ((peek >> 61) & 1) != 0;
-                        let mag = (peek << 3) >> (64 - width);
-                        if mag >= limit {
-                            return Err(SeriesError::CorruptedStream(
-                                "DeXOR suffix exceeds 10^delta",
-                            ));
-                        }
-                        if neg { -(mag as i64) } else { mag as i64 }
+                    let mag = (peek << 2) >> (64 - c10_width);
+                    if mag >= c10_limit {
+                        return Err(SeriesError::CorruptedStream(
+                            "DeXOR suffix exceeds 10^delta",
+                        ));
+                    }
+                    if prev_alpha_sign < 0 {
+                        -(mag as i64)
                     } else {
-                        inp.consume(width + 2)?;
-                        let mag = (peek << 2) >> (64 - width);
-                        if mag >= limit {
-                            return Err(SeriesError::CorruptedStream(
-                                "DeXOR suffix exceeds 10^delta",
-                            ));
-                        }
-                        if prev_alpha_sign < 0 {
-                            -(mag as i64)
-                        } else {
-                            mag as i64
-                        }
+                        mag as i64
                     }
                 };
-                let v_int = prev_alpha_scaled
-                    .checked_add(beta)
-                    .ok_or(SeriesError::CorruptedStream("DeXOR mantissa overflow"))?;
+                let v_int = prev_alpha_scaled + beta;
                 if v_int.unsigned_abs() >= (F64_MAX_EXACT_INT as u64) {
                     return Err(SeriesError::CorruptedStream("DeXOR mantissa out of range"));
                 }
-                prev_v_int = v_int;
-                batch_ints[batch_len] = v_int;
-                batch_len += 1;
-                if batch_len == 16 {
-                    flush_batch_f64(&batch_ints, 16, prev_q, out);
-                    batch_len = 0;
-                }
+                let val = if prev_q < 0 {
+                    (v_int as f64) / c10_scale
+                } else if prev_q > 0 {
+                    (v_int as f64) * c10_scale
+                } else {
+                    v_int as f64
+                };
+                dst[idx] = val;
+                last_val = val;
+                idx += 1;
                 continue;
             }
 
-            // Transitioning out of batched Case 0/10 run: flush pending ints and materialize prev_bits.
-            if batch_len > 0 {
-                flush_batch_f64(&batch_ints, batch_len, prev_q, out);
-                batch_len = 0;
-            }
-            if alpha_valid {
-                prev_bits = out.last().copied().unwrap_or(0.0).to_bits();
-            }
+            // Cold transition cases (110 / 1110 / 1111): materialize prev_bits lazily.
+            let prev_bits = last_val.to_bits();
+            let ones = (!peek).leading_zeros();
 
             if ones == 2 {
                 // Case 110: reuse prev_q, new 4-bit delta.
@@ -550,13 +588,31 @@ impl DeXorValueStateF64 {
                 if v_int.unsigned_abs() >= (F64_MAX_EXACT_INT as u64) {
                     return Err(SeriesError::CorruptedStream("DeXOR mantissa out of range"));
                 }
-                prev_v_int = v_int;
                 prev_delta = delta;
                 prev_alpha_sign = alpha_sign;
                 prev_alpha_scaled = alpha_scaled;
                 alpha_valid = true;
-                batch_ints[0] = v_int;
-                batch_len = 1;
+                c10_width = L_BAR[delta as usize];
+                c10_total_bits = if delta == 0 {
+                    2
+                } else if alpha_sign == 0 {
+                    c10_width + 3
+                } else {
+                    c10_width + 2
+                };
+                c10_need_bits = c10_total_bits.max(13);
+                c10_limit = POW10_I64[delta as usize] as u64;
+
+                let val = if prev_q < 0 {
+                    (v_int as f64) / c10_scale
+                } else if prev_q > 0 {
+                    (v_int as f64) * c10_scale
+                } else {
+                    v_int as f64
+                };
+                dst[idx] = val;
+                last_val = val;
+                idx += 1;
             } else if ones == 3 {
                 // Case 1110: new 5-bit q + 4-bit delta.
                 inp.consume(13)?;
@@ -578,13 +634,32 @@ impl DeXorValueStateF64 {
                     return Err(SeriesError::CorruptedStream("DeXOR mantissa out of range"));
                 }
                 prev_q = q;
-                prev_v_int = v_int;
                 prev_delta = delta;
                 prev_alpha_sign = alpha_sign;
                 prev_alpha_scaled = alpha_scaled;
                 alpha_valid = true;
-                batch_ints[0] = v_int;
-                batch_len = 1;
+                c10_width = L_BAR[delta as usize];
+                c10_total_bits = if delta == 0 {
+                    2
+                } else if alpha_sign == 0 {
+                    c10_width + 3
+                } else {
+                    c10_width + 2
+                };
+                c10_need_bits = c10_total_bits.max(13);
+                c10_limit = POW10_I64[delta as usize] as u64;
+                c10_scale = POW10_F64[q.unsigned_abs() as usize];
+
+                let val = if q < 0 {
+                    (v_int as f64) / c10_scale
+                } else if q > 0 {
+                    (v_int as f64) * c10_scale
+                } else {
+                    v_int as f64
+                };
+                dst[idx] = val;
+                last_val = val;
+                idx += 1;
             } else {
                 // Case 1111: Exception Handler (Exponential Subtraction).
                 inp.consume(4)?;
@@ -621,17 +696,15 @@ impl DeXorValueStateF64 {
                     }
                     (sign << 63) | ((new_exp as u64) << 52) | frac
                 };
-                prev_bits = v_bits;
                 alpha_valid = false;
-                out.push(f64::from_bits(v_bits));
+                c10_need_bits = 13;
+                last_val = f64::from_bits(v_bits);
+                dst[idx] = last_val;
+                idx += 1;
             }
         }
 
-        if batch_len > 0 {
-            flush_batch_f64(&batch_ints, batch_len, prev_q, out);
-        }
-
-        Ok(())
+        inp.check_eof()
     }
 }
 
@@ -639,46 +712,6 @@ impl Default for DeXorValueStateF64 {
     #[inline]
     fn default() -> Self {
         Self::new()
-    }
-}
-
-/// Converts a batch of up to 16 `i64` decimal mantissas at fixed tail coordinate `q` into
-/// bit-exact IEEE-754 `f64` values, enabling LLVM AVX2 `vdivpd`/`vmulpd` auto-vectorization.
-#[cfg(feature = "alloc")]
-#[inline(always)]
-fn flush_batch_f64(ints: &[i64; 16], len: usize, q: i8, out: &mut Vec<f64>) {
-    if len == 16 {
-        let mut floats = [0.0f64; 16];
-        if q < 0 {
-            let scale = POW10_F64[(-q) as usize];
-            for i in 0..16 {
-                floats[i] = (ints[i] as f64) / scale;
-            }
-        } else if q > 0 {
-            let scale = POW10_F64[q as usize];
-            for i in 0..16 {
-                floats[i] = (ints[i] as f64) * scale;
-            }
-        } else {
-            for i in 0..16 {
-                floats[i] = ints[i] as f64;
-            }
-        }
-        out.extend_from_slice(&floats);
-    } else if q < 0 {
-        let scale = POW10_F64[(-q) as usize];
-        for &v in &ints[..len] {
-            out.push((v as f64) / scale);
-        }
-    } else if q > 0 {
-        let scale = POW10_F64[q as usize];
-        for &v in &ints[..len] {
-            out.push((v as f64) * scale);
-        }
-    } else {
-        for &v in &ints[..len] {
-            out.push(v as f64);
-        }
     }
 }
 
@@ -695,6 +728,7 @@ pub struct DeXorValueStateF32 {
     prev_int_valid: bool,
     ex_el: u8,
     ex_streak: u8,
+    ex_run: u8,
 }
 
 impl DeXorValueStateF32 {
@@ -712,6 +746,7 @@ impl DeXorValueStateF32 {
             prev_int_valid: false,
             ex_el: 1,
             ex_streak: 0,
+            ex_run: 0,
         }
     }
 
@@ -728,6 +763,7 @@ impl DeXorValueStateF32 {
         self.prev_int_valid = false;
         self.ex_el = 1;
         self.ex_streak = 0;
+        self.ex_run = 0;
     }
 
     /// Encodes the next `f32` value into `out`.
@@ -741,6 +777,14 @@ impl DeXorValueStateF32 {
 
         if !val.is_finite() || is_subnormal_f32(val) || v_bits == NEG_ZERO_F32_BITS {
             return self.encode_exception(v_bits, out);
+        }
+
+        if self.ex_run >= EX_BYPASS_THRESHOLD {
+            if self.ex_run < EX_BYPASS_PROBE_LIMIT {
+                self.ex_run += 1;
+                return self.encode_exception_bypass(v_bits, out);
+            }
+            self.ex_run = EX_BYPASS_THRESHOLD;
         }
 
         let reuse_candidate = exact_int_at_q_f32(val, v_bits, self.prev_q);
@@ -774,6 +818,7 @@ impl DeXorValueStateF32 {
                             self.prev_bits = v_bits;
                             self.prev_v_int = v_int;
                             self.prev_int_valid = true;
+                            self.ex_run = 0;
                             return Ok(());
                         }
                     }
@@ -801,13 +846,28 @@ impl DeXorValueStateF32 {
             )
         });
 
-        let search_new_q = match reuse_candidate {
-            None => true,
-            Some(v_int) => v_int % 100 == 0,
-        };
-
-        let new_q_opt = if search_new_q {
-            find_tail_f32(val, v_bits, self.prev_q).and_then(|(q_new, v_int)| {
+        let new_q_opt = match reuse_candidate {
+            Some(v_int) if v_int != 0 && v_int % 100 == 0 => {
+                let mut q_new = self.prev_q;
+                let mut m = v_int;
+                while q_new < Q_MAX && m % 10 == 0 {
+                    m /= 10;
+                    q_new += 1;
+                }
+                if q_new != self.prev_q && decimal_to_f32(m, q_new).to_bits() == v_bits {
+                    find_min_delta_f32(self.prev_bits, None, m, q_new).map(
+                        |(delta, alpha_sign, alpha_scaled, beta)| {
+                            let sign_b = u8::from(alpha_sign == 0 && delta > 0);
+                            let cost = 13 + sign_b + L_BAR[delta as usize];
+                            (cost, q_new, delta, alpha_sign, alpha_scaled, beta, m)
+                        },
+                    )
+                } else {
+                    None
+                }
+            }
+            Some(_) => None,
+            None => find_tail_f32(val, v_bits, self.prev_q).and_then(|(q_new, v_int)| {
                 if q_new == self.prev_q {
                     return None;
                 }
@@ -818,9 +878,7 @@ impl DeXorValueStateF32 {
                         (cost, q_new, delta, alpha_sign, alpha_scaled, beta, v_int)
                     },
                 )
-            })
-        } else {
-            None
+            }),
         };
 
         match (reuse_opt, new_q_opt) {
@@ -839,6 +897,7 @@ impl DeXorValueStateF32 {
                 self.prev_alpha_sign = alpha_sign;
                 self.prev_alpha_scaled = alpha_scaled;
                 self.alpha_valid = true;
+                self.ex_run = 0;
                 return Ok(());
             }
             (Some(r), None) => {
@@ -856,6 +915,7 @@ impl DeXorValueStateF32 {
                 self.prev_alpha_sign = alpha_sign;
                 self.prev_alpha_scaled = alpha_scaled;
                 self.alpha_valid = true;
+                self.ex_run = 0;
                 return Ok(());
             }
             (_, Some(n)) => {
@@ -871,6 +931,7 @@ impl DeXorValueStateF32 {
                 self.prev_alpha_sign = alpha_sign;
                 self.prev_alpha_scaled = alpha_scaled;
                 self.alpha_valid = true;
+                self.ex_run = 0;
                 return Ok(());
             }
             (None, None) => {}
@@ -881,6 +942,18 @@ impl DeXorValueStateF32 {
 
     #[inline]
     fn encode_exception<W: BitWriter>(
+        &mut self,
+        v_bits: u32,
+        out: &mut W,
+    ) -> Result<(), SeriesError> {
+        if self.ex_run < EX_BYPASS_THRESHOLD {
+            self.ex_run += 1;
+        }
+        self.encode_exception_bypass(v_bits, out)
+    }
+
+    #[inline(always)]
+    fn encode_exception_bypass<W: BitWriter>(
         &mut self,
         v_bits: u32,
         out: &mut W,
@@ -896,7 +969,6 @@ impl DeXorValueStateF32 {
             let code = (es + limit) as u64;
             let sign = ((v_bits >> 31) & 1) as u64;
             let frac = (v_bits & 0x007F_FFFF) as u64;
-            // Fuse 4-bit tag + el-bit code + 1-bit sign + 23-bit frac (total 29..=37 bits <= 64).
             let word = (0b1111u64 << (el + 24)) | (code << 24) | (sign << 23) | frac;
             out.write_bits(word, el + 28)?;
             if el > 1 && es.abs() < (1i32 << (el - 2)) {
@@ -909,7 +981,6 @@ impl DeXorValueStateF32 {
                 self.ex_streak = 0;
             }
         } else {
-            // Fuse 4-bit tag + el-bit max_code + 32-bit raw (total 37..=45 bits <= 64).
             let word = (0b1111u64 << (el + 32)) | (max_code << 32) | (v_bits as u64);
             out.write_bits(word, el + 36)?;
             if self.ex_el < EX_MAX_EL_F32 {
@@ -1059,22 +1130,23 @@ impl DeXorValueStateF32 {
         Ok(f32::from_bits(v_bits))
     }
 
-    /// High-throughput zero-copy block decoder for `f32` channels using 56-bit peek/dispatch
-    /// and batched `[i64; 16]` SIMD-auto-vectorizable conversion.
+    /// High-throughput zero-copy block decoder writing directly into pre-sized `dst[..n]`.
     #[cfg(feature = "alloc")]
-    pub(crate) fn decode_block_into(
+    pub(crate) fn decode_block_into_slice(
         first_bits: u32,
-        n: usize,
         inp: &mut SliceBitReader<'_>,
-        out: &mut Vec<f32>,
+        dst: &mut [f32],
     ) -> Result<(), SeriesError> {
-        out.push(f32::from_bits(first_bits));
-        if n <= 1 {
+        let n = dst.len();
+        if n == 0 {
+            return Ok(());
+        }
+        let mut last_val = f32::from_bits(first_bits);
+        dst[0] = last_val;
+        if n == 1 {
             return Ok(());
         }
 
-        let mut prev_bits = first_bits;
-        let mut prev_v_int = 0i64;
         let mut prev_alpha_sign = 0i8;
         let mut prev_alpha_scaled = 0i64;
         let mut prev_q = 0i8;
@@ -1083,90 +1155,89 @@ impl DeXorValueStateF32 {
         let mut ex_el = 1u8;
         let mut ex_streak = 0u8;
 
-        let mut batch_ints = [0i64; 16];
-        let mut batch_len = 0usize;
+        let mut c10_width = 0u8;
+        let mut c10_total_bits = 2u8;
+        let mut c10_need_bits = 13u8;
+        let mut c10_limit = 1u64;
+        let mut c10_fast_f32 = true;
+        let mut c10_scale_f32 = 1.0f32;
 
-        for _ in 1..n {
-            let peek = inp.peek_u64(32);
-            let ones = (!peek).leading_zeros();
+        let mut idx = 1usize;
+        while idx < n {
+            let peek = inp.peek_u64(c10_need_bits);
 
-            if ones == 0 {
-                inp.consume(1)?;
-                if alpha_valid {
-                    batch_ints[batch_len] = prev_v_int;
-                    batch_len += 1;
-                    if batch_len == 16 {
-                        flush_batch_f32(&batch_ints, 16, prev_q, out);
-                        batch_len = 0;
-                    }
-                } else {
-                    out.push(f32::from_bits(prev_bits));
+            if (peek as i64) >= 0 {
+                let avail = (inp.acc_bits() as usize).min(inp.bits_remaining() as usize);
+                let zeros = (peek.leading_zeros() as usize).min(n - idx).min(avail);
+                if zeros == 0 {
+                    return Err(SeriesError::UnexpectedEof);
                 }
+                if zeros == 64 {
+                    inp.consume(64)?;
+                } else {
+                    inp.consume_buffered(zeros as u8);
+                }
+                dst[idx..idx + zeros].fill(last_val);
+                idx += zeros;
                 continue;
             }
 
-            if ones == 1 {
+            if (peek & 0x4000_0000_0000_0000) == 0 {
                 if !alpha_valid {
                     return Err(SeriesError::CorruptedStream(
                         "DeXOR F32 case 10 without valid cached prefix",
                     ));
                 }
+                inp.consume(c10_total_bits)?;
                 let beta = if prev_delta == 0 {
-                    inp.consume(2)?;
                     0i64
+                } else if prev_alpha_sign == 0 {
+                    let neg = ((peek >> 61) & 1) != 0;
+                    let mag = (peek << 3) >> (64 - c10_width);
+                    if mag >= c10_limit {
+                        return Err(SeriesError::CorruptedStream(
+                            "DeXOR suffix exceeds 10^delta",
+                        ));
+                    }
+                    if neg { -(mag as i64) } else { mag as i64 }
                 } else {
-                    let width = L_BAR[prev_delta as usize];
-                    let limit = POW10_I64[prev_delta as usize] as u64;
-                    if prev_alpha_sign == 0 {
-                        inp.consume(width + 3)?;
-                        let neg = ((peek >> 61) & 1) != 0;
-                        let mag = (peek << 3) >> (64 - width);
-                        if mag >= limit {
-                            return Err(SeriesError::CorruptedStream(
-                                "DeXOR suffix exceeds 10^delta",
-                            ));
-                        }
-                        if neg { -(mag as i64) } else { mag as i64 }
+                    let mag = (peek << 2) >> (64 - c10_width);
+                    if mag >= c10_limit {
+                        return Err(SeriesError::CorruptedStream(
+                            "DeXOR suffix exceeds 10^delta",
+                        ));
+                    }
+                    if prev_alpha_sign < 0 {
+                        -(mag as i64)
                     } else {
-                        inp.consume(width + 2)?;
-                        let mag = (peek << 2) >> (64 - width);
-                        if mag >= limit {
-                            return Err(SeriesError::CorruptedStream(
-                                "DeXOR suffix exceeds 10^delta",
-                            ));
-                        }
-                        if prev_alpha_sign < 0 {
-                            -(mag as i64)
-                        } else {
-                            mag as i64
-                        }
+                        mag as i64
                     }
                 };
-                let v_int = prev_alpha_scaled
-                    .checked_add(beta)
-                    .ok_or(SeriesError::CorruptedStream("DeXOR F32 mantissa overflow"))?;
+                let v_int = prev_alpha_scaled + beta;
                 if v_int.unsigned_abs() >= (F32_MAX_EXACT_INT as u64) {
                     return Err(SeriesError::CorruptedStream(
                         "DeXOR F32 mantissa out of range",
                     ));
                 }
-                prev_v_int = v_int;
-                batch_ints[batch_len] = v_int;
-                batch_len += 1;
-                if batch_len == 16 {
-                    flush_batch_f32(&batch_ints, 16, prev_q, out);
-                    batch_len = 0;
-                }
+                let val = if c10_fast_f32 {
+                    if prev_q < 0 {
+                        (v_int as f32) / c10_scale_f32
+                    } else if prev_q > 0 {
+                        (v_int as f32) * c10_scale_f32
+                    } else {
+                        v_int as f32
+                    }
+                } else {
+                    decimal_to_f32(v_int, prev_q)
+                };
+                dst[idx] = val;
+                last_val = val;
+                idx += 1;
                 continue;
             }
 
-            if batch_len > 0 {
-                flush_batch_f32(&batch_ints, batch_len, prev_q, out);
-                batch_len = 0;
-            }
-            if alpha_valid {
-                prev_bits = out.last().copied().unwrap_or(0.0).to_bits();
-            }
+            let prev_bits = last_val.to_bits();
+            let ones = (!peek).leading_zeros();
 
             if ones == 2 {
                 inp.consume(7)?;
@@ -1184,13 +1255,24 @@ impl DeXorValueStateF32 {
                         "DeXOR F32 mantissa out of range",
                     ));
                 }
-                prev_v_int = v_int;
                 prev_delta = delta;
                 prev_alpha_sign = alpha_sign;
                 prev_alpha_scaled = alpha_scaled;
                 alpha_valid = true;
-                batch_ints[0] = v_int;
-                batch_len = 1;
+                c10_width = L_BAR[delta as usize];
+                c10_total_bits = if delta == 0 {
+                    2
+                } else if alpha_sign == 0 {
+                    c10_width + 3
+                } else {
+                    c10_width + 2
+                };
+                c10_need_bits = c10_total_bits.max(13);
+                c10_limit = POW10_I64[delta as usize] as u64;
+                let val = decimal_to_f32(v_int, prev_q);
+                dst[idx] = val;
+                last_val = val;
+                idx += 1;
             } else if ones == 3 {
                 inp.consume(13)?;
                 let q_enc = ((peek >> 55) & 0x1F) as i8;
@@ -1213,13 +1295,30 @@ impl DeXorValueStateF32 {
                     ));
                 }
                 prev_q = q;
-                prev_v_int = v_int;
                 prev_delta = delta;
                 prev_alpha_sign = alpha_sign;
                 prev_alpha_scaled = alpha_scaled;
                 alpha_valid = true;
-                batch_ints[0] = v_int;
-                batch_len = 1;
+                c10_width = L_BAR[delta as usize];
+                c10_total_bits = if delta == 0 {
+                    2
+                } else if alpha_sign == 0 {
+                    c10_width + 3
+                } else {
+                    c10_width + 2
+                };
+                c10_need_bits = c10_total_bits.max(13);
+                c10_limit = POW10_I64[delta as usize] as u64;
+                c10_fast_f32 = (-10..=10).contains(&q);
+                c10_scale_f32 = if c10_fast_f32 {
+                    POW10_F32[q.unsigned_abs() as usize]
+                } else {
+                    1.0
+                };
+                let val = decimal_to_f32(v_int, q);
+                dst[idx] = val;
+                last_val = val;
+                idx += 1;
             } else {
                 inp.consume(4)?;
                 let max_code = (1u64 << ex_el) - 1;
@@ -1255,17 +1354,15 @@ impl DeXorValueStateF32 {
                     }
                     (sign << 31) | ((new_exp as u32) << 23) | frac
                 };
-                prev_bits = v_bits;
                 alpha_valid = false;
-                out.push(f32::from_bits(v_bits));
+                c10_need_bits = 13;
+                last_val = f32::from_bits(v_bits);
+                dst[idx] = last_val;
+                idx += 1;
             }
         }
 
-        if batch_len > 0 {
-            flush_batch_f32(&batch_ints, batch_len, prev_q, out);
-        }
-
-        Ok(())
+        inp.check_eof()
     }
 }
 
@@ -1273,34 +1370,6 @@ impl Default for DeXorValueStateF32 {
     #[inline]
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[cfg(feature = "alloc")]
-#[inline(always)]
-fn flush_batch_f32(ints: &[i64; 16], len: usize, q: i8, out: &mut Vec<f32>) {
-    if len == 16 && (-10..=10).contains(&q) {
-        let mut floats = [0.0f32; 16];
-        if q < 0 {
-            let scale = POW10_F32[(-q) as usize];
-            for i in 0..16 {
-                floats[i] = (ints[i] as f32) / scale;
-            }
-        } else if q > 0 {
-            let scale = POW10_F32[q as usize];
-            for i in 0..16 {
-                floats[i] = (ints[i] as f32) * scale;
-            }
-        } else {
-            for i in 0..16 {
-                floats[i] = ints[i] as f32;
-            }
-        }
-        out.extend_from_slice(&floats);
-    } else {
-        for &v in &ints[..len] {
-            out.push(decimal_to_f32(v, q));
-        }
     }
 }
 

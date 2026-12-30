@@ -850,3 +850,68 @@ fn stress_noisy_multiscale_and_high_precision_bit_exact_and_flat_meta() {
         assert_eq!(dec32.channels[1][i].to_bits(), f32_ch1[i].to_bits());
     }
 }
+
+#[cfg(feature = "parallel")]
+#[test]
+fn parallel_pack_decode_and_range_match_serial_bit_for_bit() {
+    let n = 10_000usize;
+    let mut rng = Rng64::new(0x50A2_A11E_1000_2026u64);
+    let ts: Vec<i64> = (0..n).map(|i| 1_735_689_600_000i64 + (i as i64) * 60_000).collect();
+
+    let mut ch0 = Vec::with_capacity(n);
+    let mut ch1 = Vec::with_capacity(n);
+    let mut ch2 = Vec::with_capacity(n);
+    let mut v0 = 2145i64;
+    let mut v2 = 47.070_714_159_265_35f64;
+    for i in 0..n {
+        if i % 5 != 0 {
+            v0 = (v0 + rng.next_i64_range(-3, 3)).clamp(0, 5000);
+        }
+        ch0.push((v0 as f64) / 100.0);
+        ch1.push(if i % 97 == 0 {
+            f64::from_bits(rng.next_u64())
+        } else {
+            ((rng.next_i64_range(-5000, 5000)) as f64) * 0.001
+        });
+        v2 += (((rng.next_u64() >> 11) as f64) / ((1u64 << 53) as f64) - 0.5) * 1e-4;
+        ch2.push(v2);
+    }
+
+    let serial_bytes = pack_f64(&ts, &[&ch0, &ch1, &ch2], 256).unwrap();
+    let parallel_bytes = BlockWriter::pack_f64_parallel(&ts, &[&ch0, &ch1, &ch2], 256).unwrap();
+    assert_eq!(
+        parallel_bytes, serial_bytes,
+        "pack_f64_parallel must produce byte-identical SSP1 archive to serial pack_f64"
+    );
+
+    let archive = SspArchive::open(&parallel_bytes).unwrap();
+    let dec_serial = archive.decode_all_f64().unwrap();
+    let dec_parallel = archive.decode_all_f64_parallel().unwrap();
+    assert_eq!(dec_parallel.timestamps, dec_serial.timestamps);
+    assert_eq!(dec_parallel.channels.len(), 3);
+    for c in 0..3 {
+        assert_eq!(dec_parallel.channels[c].len(), n);
+        for i in 0..n {
+            assert_eq!(
+                dec_parallel.channels[c][i].to_bits(),
+                dec_serial.channels[c][i].to_bits(),
+                "parallel decode mismatch ch={c} idx={i}"
+            );
+        }
+    }
+
+    let t0 = ts[311];
+    let t1 = ts[8_888];
+    let r_serial = archive.decode_range_f64(t0, t1).unwrap();
+    let r_parallel = archive.decode_range_f64_parallel(t0, t1).unwrap();
+    assert_eq!(r_parallel.timestamps, r_serial.timestamps);
+    for c in 0..3 {
+        assert_eq!(r_parallel.channels[c].len(), r_serial.channels[c].len());
+        for i in 0..r_serial.channels[c].len() {
+            assert_eq!(
+                r_parallel.channels[c][i].to_bits(),
+                r_serial.channels[c][i].to_bits()
+            );
+        }
+    }
+}

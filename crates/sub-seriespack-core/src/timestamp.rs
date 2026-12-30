@@ -145,6 +145,57 @@ pub(crate) fn decode_dod_fast(inp: &mut SliceBitReader<'_>) -> Result<i64, Serie
     }
 }
 
+/// Burst-decodes `count` DoD timestamps directly into `dst[..count]` starting from
+/// `(prev_ts, prev_delta)`.
+///
+/// Consecutive `0` bits (`D == 0`, constant cadence) are burst-decoded via
+/// `peek.leading_zeros()` into a tight arithmetic-progression fill loop with a single
+/// bit-reader advance per burst.
+#[cfg(feature = "alloc")]
+pub(crate) fn decode_dod_slice_fast(
+    inp: &mut SliceBitReader<'_>,
+    mut prev_ts: i64,
+    mut prev_delta: i64,
+    dst: &mut [i64],
+) -> Result<(), SeriesError> {
+    let total = dst.len();
+    let mut i = 0usize;
+    while i < total {
+        let peek = inp.peek_u64(16);
+        let avail = inp.acc_bits() as usize;
+        if avail == 0 {
+            return Err(SeriesError::UnexpectedEof);
+        }
+        // Fast burst path for consecutive `0` (`dod == 0`) bits!
+        let zeros = (peek.leading_zeros() as usize)
+            .min(total - i)
+            .min(avail)
+            .min(inp.bits_remaining() as usize);
+        if zeros > 0 {
+            if zeros == 64 {
+                inp.consume(64)?;
+            } else {
+                inp.consume_buffered(zeros as u8);
+            }
+            let slice = &mut dst[i..i + zeros];
+            for slot in slice.iter_mut() {
+                prev_ts = prev_ts.wrapping_add(prev_delta);
+                *slot = prev_ts;
+            }
+            i += zeros;
+            continue;
+        }
+
+        // Non-zero DoD: dispatch via leading ones.
+        let dod = decode_dod_fast(inp)?;
+        prev_delta = prev_delta.wrapping_add(dod);
+        prev_ts = prev_ts.wrapping_add(prev_delta);
+        dst[i] = prev_ts;
+        i += 1;
+    }
+    inp.check_eof()
+}
+
 /// Stateful `O(1)` Delta-of-Delta timestamp encoder.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TimestampEncoder {

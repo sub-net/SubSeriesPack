@@ -13,6 +13,8 @@
 
 #[cfg(feature = "alloc")]
 extern crate alloc;
+#[cfg(feature = "parallel")]
+extern crate std;
 
 pub mod bits;
 pub mod crc32;
@@ -50,6 +52,8 @@ pub use archive::{
     flatten_minmax_bins, pack_f32, pack_f64, ArchiveBitStats, BlockReader, BlockWriter,
     DecodedSeriesF32, DecodedSeriesF64, MinMaxBin, SspArchive,
 };
+#[cfg(feature = "parallel")]
+pub use archive::pack_f64_parallel;
 #[cfg(feature = "alloc")]
 pub use bits::VecBitWriter;
 #[cfg(feature = "alloc")]

@@ -244,6 +244,13 @@ impl<'a> SliceBitReader<'a> {
         self.acc_bits = avail_bits as u8;
     }
 
+    /// Returns the number of currently buffered valid bits in `acc` (`0..=64`).
+    #[cfg(feature = "alloc")]
+    #[inline(always)]
+    pub(crate) fn acc_bits(&self) -> u8 {
+        self.acc_bits
+    }
+
     /// Ensures `acc` holds at least `min_bits` valid bits (up to 56) whenever enough bits
     /// remain in the buffer, then returns the MSB-aligned `u64` peek window.
     #[cfg(feature = "alloc")]
@@ -265,9 +272,36 @@ impl<'a> SliceBitReader<'a> {
             return Err(SeriesError::UnexpectedEof);
         }
         self.bits_read = next_read;
-        self.acc <<= count;
-        self.acc_bits = self.acc_bits.saturating_sub(count);
+        if count == 64 {
+            self.acc = 0;
+            self.acc_bits = 0;
+        } else {
+            self.acc <<= count;
+            self.acc_bits = self.acc_bits.saturating_sub(count);
+        }
         Ok(())
+    }
+
+    /// Fast unchecked-EOF consume for hot loops that guarantee `count <= self.acc_bits` and
+    /// `self.bits_read + count <= self.total_bits` (verified via [`Self::check_eof`] or
+    /// `count < 64`). Pure safe Rust; zero panics.
+    #[cfg(feature = "alloc")]
+    #[inline(always)]
+    pub(crate) fn consume_buffered(&mut self, count: u8) {
+        self.bits_read += count as u64;
+        self.acc <<= count;
+        self.acc_bits -= count;
+    }
+
+    /// Verifies that `bits_read` has not exceeded `total_bits`.
+    #[cfg(feature = "alloc")]
+    #[inline(always)]
+    pub(crate) fn check_eof(&self) -> Result<(), SeriesError> {
+        if self.bits_read > self.total_bits {
+            Err(SeriesError::UnexpectedEof)
+        } else {
+            Ok(())
+        }
     }
 }
 

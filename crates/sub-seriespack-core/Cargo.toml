@@ -14,6 +14,7 @@ categories = ["compression", "encoding", "no-std", "embedded"]
 [features]
 default = ["alloc"]
 alloc = []
+parallel = ["alloc"]
 
 [lib]
 path = "src/lib.rs"
