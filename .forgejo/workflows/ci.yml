@@ -73,7 +73,8 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
-          cargo build --locked --release -p sub-seriespack-cli --bin sub-seriespack -p sub-seriespack-ffi
+          cargo build --locked --release -p sub-seriespack-cli --bin sub-seriespack
+          cargo build --locked --release -p sub-seriespack-ffi
           target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
           bin_dir="${target_dir}/release"
           work="${RUNNER_TEMP:-/tmp}/subseriespack-ci-cli"
