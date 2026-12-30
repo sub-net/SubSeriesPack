@@ -22,6 +22,8 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          rustc --version
+          cargo --version
           export CARGO_TARGET_DIR="${RUNNER_TEMP:-/tmp}/subseriespack-bench-target"
           rm -rf "${CARGO_TARGET_DIR}"
           mkdir -p "${CARGO_TARGET_DIR}"
@@ -40,6 +42,16 @@ jobs:
           "${bin}" measure --check-gates
           echo "=== 4-profile benchmark suite ==="
           "${bin}" measure --suite
+
+      - name: Run head-to-head competitor benchmarks
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo run \
+            --manifest-path crates/sub-seriespack-bench/Cargo.toml \
+            --locked \
+            --release \
+            --target-dir "${RUNNER_TEMP:-/tmp}/subseriespack-bench-target" --
 
       - name: Clean up temporary directories
         if: always()

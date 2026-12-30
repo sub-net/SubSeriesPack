@@ -6,6 +6,9 @@ members = [
     "crates/sub-seriespack-ffi",
     "crates/sub-seriespack-wasm",
 ]
+exclude = [
+    "crates/sub-seriespack-bench",
+]
 
 [workspace.package]
 version = "0.1.0"

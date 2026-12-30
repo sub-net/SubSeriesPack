@@ -1,0 +1,27 @@
+[workspace]
+
+[package]
+name = "sub-seriespack-bench"
+description = "Head-to-head compression and seek benchmark harness for SubSeriesPack"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://git.exil.es/algo/SubSeriesPack"
+authors = ["Sub-Net e.U. <info@sub-net.at>", "SubSeriesPack contributors"]
+publish = false
+
+[[bin]]
+name = "sub-seriespack-bench"
+path = "src/main.rs"
+
+[dependencies]
+alp = "0.0.6"
+lz4_flex = "1.0.1"
+pco = "1.1.0"
+snap = "1.1.2"
+sub-seriespack-core = { path = "../sub-seriespack-core" }
+zstd = "0.14.6"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
