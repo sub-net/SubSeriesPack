@@ -1,6 +1,6 @@
 # SubSeriesPack
 
-**SubSeriesPack** (`SSP1`) is a `#![no_std]` pure-Rust lossless streaming time-series codec combining **DeXOR** decimal-space XOR floating-point compression (`arxiv:2601.00695`) with Gorilla-style delta-of-delta UTC millisecond timestamps, a seekable block directory, explicit multi-architecture SIMD (`SSE4.2`/`pclmulqdq` + `AVX2`/`FMA` + `AVX-512` + `NEON` + `WASM simd128`), a zero-dependency `parallel` multi-core engine, and a portable `wgpu` WGSL GPU bulk-to-VRAM decoder.
+**SubSeriesPack** (`SSP1`, `v0.3.0`) is a `#![no_std]` pure-Rust lossless streaming time-series codec combining **DeXOR** decimal-space XOR floating-point compression (`arxiv:2601.00695`) with Gorilla-style delta-of-delta UTC millisecond timestamps, a seekable block directory, explicit multi-architecture SIMD (`SSE4.2`/`pclmulqdq` + `AVX2`/`FMA` + `AVX-512` + `NEON` + `WASM simd128`), a zero-dependency `parallel` multi-core engine, and a portable `wgpu` WGSL GPU bulk-to-VRAM decoder.
 
 - **Canonical repository:** <https://git.exil.es/algo/SubSeriesPack>
 - **GitHub mirror:** <https://github.com/sub-net/SubSeriesPack> · **All Sub-Net OSS:** <https://github.com/sub-net>
@@ -18,26 +18,26 @@ SubSeriesPack implements **DeXOR** (*DeXOR: Enabling XOR in Decimal Space for St
 
 The core codec is original `#![no_std]` Rust with zero external compression crates (`#![forbid(unsafe_code)]` whenever `simd` is disabled; all SIMD intrinsics are isolated inside `src/simd.rs` under `#[deny(unsafe_op_in_unsafe_fn)]`).
 
-## Benchmarks
+## Benchmarks (`v0.3.0`)
 
 ### CPU Head-to-Head (`linux-amd64` CI, Xeon E5-2695 v4 `AVX2` + `FMA` + `SSE4.2` + `pclmulqdq`)
 
 Measured in release mode via `crates/sub-seriespack-bench` (`100%` IEEE-754 `to_bits()` lossless verified for every codec on identical column-major `f64` arrays; `MB/s` computed over raw `f64` value bytes; `reuse` uses zero-page-fault `decode_all_f64_into` / `decode_all_f64_parallel_into`):
 
-| Profile | Metric | **SSP1 1-Core (`reuse`)** | **SSP1 `parallel` (`reuse`)** | `pco-default` | `alp+for` | `chimp128` | `gorilla` | `zstd-19` |
+| Profile | Metric | **SSP1 1-Core (`reuse`)** | **SSP1 `parallel` (`reuse` / alloc)** | `pco-default` | `alp+for` | `chimp128` | `gorilla` | `zstd-19` |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | **`synthetic_1y_env_4ch`** (`525,600 × 4 ch`) | b/val (geo / comb) | **4.89 / 5.39** | **4.89 / 5.39** | 2.86 / 3.04 | 7.67 / 8.00 | 13.31 / 13.62 | 33.41 / 37.62 | 4.33 / 4.94 |
-| | Encode MB/s | **264.0** | **2,195.1** *(up to **2,815**)* | 140.5 | 285.9 | 611.5 | 352.3 | 1.7 |
-| | Decode MB/s | **456.0** *(alloc 373.6)* | **4,502.7** *(4.50 GB/s!)* | 661.7 | 1,324.4 | 684.1 | 667.3 | 1,067.3 |
+| | Encode MB/s | **264.0** | **2,387.6** | 140.5 | 285.9 | 611.5 | 352.3 | 1.7 |
+| | Decode MB/s | **444.2** *(alloc 373.6)* | **4,985.0** *(4.99 GB/s!)* / **2,212.8** | 661.7 | 1,324.4 | 684.1 | 667.3 | 1,067.3 |
 | **`noisy_decimal_dp6`** (`262,144 × 4 ch`) | b/val (geo / comb) | **15.83 / 15.98** | **15.83 / 15.98** | 11.58 / 11.77 | 14.41 / 14.49 | 33.05 / 33.68 | 57.41 / 57.60 | 19.16 / 19.33 |
 | | Encode MB/s | **182.6** | **1,476.4** | 83.8 | 252.6 | 344.7 | 496.8 | 2.7 |
-| | Decode MB/s | **484.3** *(alloc 461.5)* | **2,164.6** | 679.5 | 1,299.1 | 444.7 | 391.8 | 492.4 |
+| | Decode MB/s | **484.3** *(alloc 461.5)* | **2,377.6** / **1,876.6** | 679.5 | 1,299.1 | 444.7 | 391.8 | 492.4 |
 | **`multiscale_var_q`** (`262,144 × 4 ch`) | b/val (geo / comb) | **18.49 / 19.27** | **18.49 / 19.27** | 18.17 / 19.31 | 32.63 / 32.78 | 38.16 / 38.31 | 64.57 / 64.57 | 16.43 / 16.89 |
 | | Encode MB/s | **102.1** | **991.3** | 53.6 | 198.3 | 344.5 | 694.5 | 2.3 |
-| | Decode MB/s | **307.4** | **2,012.4** | 471.8 | 1,019.4 | 431.1 | 480.7 | 507.6 |
+| | Decode MB/s | **307.4** | **2,094.9** / **1,578.7** | 471.8 | 1,019.4 | 431.1 | 480.7 | 507.6 |
 | **`high_precision_dp16`** (`262,144 × 4 ch`) | b/val (geo / comb) | 57.64 / 57.65 | 57.64 / 57.65 | 35.59 / 36.62 | 55.25 / 55.47 | 45.30 / 45.43 | 46.96 / 47.24 | 42.71 / 43.96 |
 | | Encode MB/s | **222.4** | **1,429.3** | 155.8 | 153.6 | 396.0 | 529.2 | 3.8 |
-| | Decode MB/s | **365.5** | **2,288.7** | 1,146.3 | 949.7 | 547.6 | 442.3 | 453.4 |
+| | Decode MB/s | **365.5** | **1,913.9** / **1,468.7** | 1,146.3 | 949.7 | 547.6 | 442.3 | 453.4 |
 
 ### Random-Seek Latency (7-Day / `10,080`-Point Slice from 1-Year `synthetic_1y_env_4ch`)
 
@@ -52,10 +52,10 @@ Measured headless (`compatible_surface: None`) via `cargo run --release -p sub-s
 
 | Mode | Output (MB) | `block = 1024` Kernel VRAM | `block = 256` High-Occupancy Kernel VRAM | Accuracy |
 |---|---:|---:|---:|:---:|
-| **`decode_f64_exact`** (`SSP1 F64` → VRAM `f64`) | 134.55 | 2.580 ms / **52.15 GB/s** | 1.325 ms / **101.58 GB/s** | **100% `to_bits()` bit-exact** |
-| **`decode_f64_to_f32`** (`SSP1 F64` → VRAM `f32`) | 67.28 | 2.105 ms / **31.97 GB/s** | 1.368 ms / **49.17 GB/s** | **0-ULP exact `(v as f32)`** |
-| **`decode_f32_native`** (`SSP1 F32` → VRAM `f32`) | 67.28 | 2.462 ms / **27.33 GB/s** | 1.375 ms / **48.93 GB/s** | **100% `to_bits()` bit-exact** (incl. sNaN) |
-| **`decode_timestamps_dod`** (`SSP1 DoD` → VRAM `i64`) | 33.64 | 0.149 ms / **225.49 GB/s** | 0.114 ms / **296.31 GB/s** | **100% bit-exact wrapping `i64`** |
+| **`decode_f64_exact`** (`SSP1 F64` → VRAM `f64`) | 134.55 | 2.093 ms / **64.28 GB/s** *(33.16 GB/s U+K)* | 1.153 ms / **116.72 GB/s** | **100% `to_bits()` bit-exact** |
+| **`decode_f64_to_f32`** (`SSP1 F64` → VRAM `f32`) | 67.28 | 2.333 ms / **28.84 GB/s** | 1.863 ms / **36.11 GB/s** | **0-ULP exact `(v as f32)`** |
+| **`decode_f32_native`** (`SSP1 F32` → VRAM `f32`) | 67.28 | 2.255 ms / **29.84 GB/s** | 1.590 ms / **42.31 GB/s** | **100% `to_bits()` bit-exact** (incl. sNaN) |
+| **`decode_timestamps_dod`** (`SSP1 DoD` → VRAM `i64`) | 33.64 | 0.114 ms / **295.24 GB/s** | 0.073 ms / **460.14 GB/s** | **100% bit-exact wrapping `i64`** |
 
 ## Crates
 
