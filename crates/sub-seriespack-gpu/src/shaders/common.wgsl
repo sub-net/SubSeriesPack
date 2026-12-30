@@ -1,4 +1,4 @@
-// Shared baseline-portable WGSL 64/128-bit integer, bitstream reader, and exact
+// Shared baseline-portable WGSL 64/128-bit integer, aligned bitstream reader, and exact
 // IEEE-754 f64/f32 decimal-reconstruction math for SubSeriesPack (SSP1).
 // Requires ZERO GPU extensions (passes naga Capabilities::empty()).
 
@@ -62,6 +62,35 @@ var<private> RECIP_HI: array<u32, 23> = array<u32, 23>(
     0u, 3435973836u, 2748779069u, 2199023255u, 3518437208u, 2814749767u, 2251799813u, 3602879701u,
     2882303761u, 2305843009u, 3689348814u, 2951479051u, 2361183241u, 3777893186u, 3022314549u, 2417851639u,
     3868562622u, 3094850098u, 2475880078u, 3961408125u, 3169126500u, 2535301200u, 4056481920u
+);
+
+// 96-bit ceiling reciprocals ceil(2^(96 + B - 1) / 5^k) for k in 1..=13:
+// 3-multiply exact f64 division for all u32 |v_int| < 2^32 (zero remainder check needed).
+var<private> R96_W0: array<u32, 14> = array<u32, 14>(
+    0u, 3435973837u, 1030792152u, 1683627181u, 3552796948u, 265257181u, 2789186122u,
+    1026723959u, 4257353004u, 828902025u, 3044230159u, 4153371046u, 4181690296u, 677750259u
+);
+
+var<private> R96_W1: array<u32, 14> = array<u32, 14>(
+    0u, 3435973836u, 1889785610u, 2370821947u, 3793315115u, 457671715u, 2943117749u,
+    3849994940u, 2221002492u, 917808535u, 3186480574u, 3408177918u, 1867548875u, 1270091283u
+);
+
+var<private> R96_W2: array<u32, 14> = array<u32, 14>(
+    0u, 3435973836u, 2748779069u, 2199023255u, 3518437208u, 2814749767u, 2251799813u,
+    3602879701u, 2882303761u, 2305843009u, 3689348814u, 2951479051u, 2361183241u, 3777893186u
+);
+
+// 64-bit ceiling reciprocals ceil(2^(64 + B - 1) / 5^k) for k in 1..=10:
+// 2-multiply 0.5-ULP bit-exact f32 division for all |v_int| < 2^24.
+var<private> R64_W0: array<u32, 11> = array<u32, 11>(
+    0u, 3435973837u, 1889785611u, 2370821948u, 3793315116u, 457671716u,
+    2943117750u, 3849994941u, 2221002493u, 917808536u, 3186480575u
+);
+
+var<private> R64_W1: array<u32, 11> = array<u32, 11>(
+    0u, 3435973836u, 2748779069u, 2199023255u, 3518437208u, 2814749767u,
+    2251799813u, 3602879701u, 2882303761u, 2305843009u, 3689348814u
 );
 
 var<private> POW10_F32: array<f32, 11> = array<f32, 11>(
@@ -171,12 +200,6 @@ fn u64_mul_128(a: vec2<u32>, b: vec2<u32>) -> vec4<u32> {
     return vec4<u32>(w0, w1, w2, w3);
 }
 
-fn u64_mul_lo(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
-    let p00 = u32_mul_wide(a.x, b.x);
-    let hi = p00.y + a.x * b.y + a.y * b.x;
-    return vec2<u32>(p00.x, hi);
-}
-
 fn u128_sub(a: vec4<u32>, b: vec4<u32>) -> vec4<u32> {
     let w0 = a.x - b.x;
     let b0 = select(0u, 1u, a.x < b.x);
@@ -236,7 +259,6 @@ fn u128_msb(a: vec4<u32>) -> u32 {
     return 31u - countLeadingZeros(a.x);
 }
 
-// Extract bit `idx` (0..127) of a u128.
 fn u128_bit(a: vec4<u32>, idx: u32) -> u32 {
     let w = idx >> 5u;
     let b = idx & 31u;
@@ -246,7 +268,6 @@ fn u128_bit(a: vec4<u32>, idx: u32) -> u32 {
     return (a.w >> b) & 1u;
 }
 
-// Returns true if any bit strictly below `bit_count` (0..128) is non-zero.
 fn u128_any_low_bits(a: vec4<u32>, bit_count: u32) -> bool {
     if (bit_count == 0u) { return false; }
     if (bit_count < 32u) {
@@ -267,7 +288,6 @@ fn u128_any_low_bits(a: vec4<u32>, bit_count: u32) -> bool {
     return (a.x | a.y | a.z) != 0u || (a.w & m) != 0u;
 }
 
-// Shift u128 right by `s` (0..75) returning the low 64 bits.
 fn u128_shr_to_u64(a: vec4<u32>, s: u32) -> vec2<u32> {
     if (s == 0u) { return vec2<u32>(a.x, a.y); }
     if (s < 32u) {
@@ -286,10 +306,10 @@ fn u128_shr_to_u64(a: vec4<u32>, s: u32) -> vec2<u32> {
     return vec2<u32>((a.z >> rs) | (a.w << ls), a.w >> rs);
 }
 
-// --- MSB-first Bitstream Reader over ssp_words (LE u32 storage) ---
+// --- Aligned MSB-first Bitstream Reader over ssp_words (1 word load per refill) ---
 
 struct BitCursor {
-    byte_pos: u32,
+    word_pos: u32,
     word_len: u32,
     acc: vec2<u32>,
     acc_bits: u32,
@@ -302,37 +322,29 @@ fn bswap32(x: u32) -> u32 {
         | ((x & 0xFF000000u) >> 24u);
 }
 
-fn load_be_u32(byte_pos: u32, word_len: u32) -> u32 {
-    let wi = byte_pos >> 2u;
-    let rem = byte_pos & 3u;
-    let w0 = select(0u, ssp_words[wi], wi < word_len);
-    if (rem == 0u) {
-        return bswap32(w0);
-    }
-    let w1 = select(0u, ssp_words[wi + 1u], wi + 1u < word_len);
-    let sh = rem << 3u;
-    let le = (w0 >> sh) | (w1 << (32u - sh));
-    return bswap32(le);
-}
-
-fn br_init(byte_offset: u32) -> BitCursor {
-    var c: BitCursor;
-    c.byte_pos = byte_offset;
-    c.word_len = arrayLength(&ssp_words);
-    c.acc = vec2<u32>(0u, 0u);
-    c.acc_bits = 0u;
-    return c;
-}
-
 fn br_refill(c: ptr<function, BitCursor>) {
     if ((*c).acc_bits <= 32u) {
-        let w = load_be_u32((*c).byte_pos, (*c).word_len);
-        (*c).byte_pos += 4u;
+        let wp = (*c).word_pos;
+        let w = bswap32(select(0u, ssp_words[wp], wp < (*c).word_len));
+        (*c).word_pos = wp + 1u;
         let shift = 32u - (*c).acc_bits;
         let added = u64_shl(vec2<u32>(w, 0u), shift);
         (*c).acc = vec2<u32>((*c).acc.x | added.x, (*c).acc.y | added.y);
         (*c).acc_bits += 32u;
     }
+}
+
+fn br_init(byte_offset: u32) -> BitCursor {
+    var c: BitCursor;
+    let wl = arrayLength(&ssp_words);
+    let wi = byte_offset >> 2u;
+    let rem = byte_offset & 3u;
+    let w0 = bswap32(select(0u, ssp_words[wi], wi < wl));
+    c.word_pos = wi + 1u;
+    c.word_len = wl;
+    c.acc = vec2<u32>(0u, w0 << (rem << 3u));
+    c.acc_bits = (4u - rem) << 3u;
+    return c;
 }
 
 fn br_read_u32(c: ptr<function, BitCursor>, n: u32) -> u32 {
@@ -359,11 +371,91 @@ fn br_read_u64(c: ptr<function, BitCursor>, n: u32) -> vec2<u32> {
     return vec2<u32>(lo, hi);
 }
 
-// --- Exact IEEE-754 f64 arithmetic via u32 limbs (bit-identical to hardware divsd/mulsd) ---
+// --- Exact IEEE-754 f64/f32 arithmetic via u32 limbs (bit-identical to hardware divsd/mulsd) ---
 
-// Computes exact IEEE-754 f64 bits for `(-1)^sign * (mag * 2^e2_offset) * 10^exp10`
-// where `mag` in `1..2^53`, `exp10` in `-22..=22`.
-// Assumes result is a normal finite f64 (always true for DeXOR q in -20..=11 and alpha scaling).
+// 3-multiply exact f64 division for u32 mag in 1..2^32 and k in 1..=13 (zero remainder check).
+fn fast_f64_div_pow10_u32(sign: u32, mag_u32: u32, k: u32) -> vec2<u32> {
+    let b = POW5_BITS[k];
+    let lz = countLeadingZeros(mag_u32);
+    let m_msb = 31u - lz;
+    let m_norm = mag_u32 << lz;
+
+    let p0 = u32_mul_wide(m_norm, R96_W0[k]);
+    let p1 = u32_mul_wide(m_norm, R96_W1[k]);
+    let p2 = u32_mul_wide(m_norm, R96_W2[k]);
+
+    let w1 = p1.x + p0.y;
+    let c1 = select(0u, 1u, w1 < p1.x);
+    let s2 = p1.y + p2.x;
+    let c2a = select(0u, 1u, s2 < p1.y);
+    let w2 = s2 + c1;
+    let c2b = select(0u, 1u, w2 < s2);
+    let w3 = p2.y + c2a + c2b;
+
+    var exp_unbiased = i32(m_msb) - i32(b - 1u) - i32(k);
+    var sig: vec2<u32>;
+    var rb: u32;
+    if ((w3 & 0x80000000u) != 0u) {
+        sig = vec2<u32>((w3 << 21u) | (w2 >> 11u), w3 >> 11u);
+        rb = (w2 >> 10u) & 1u;
+    } else {
+        exp_unbiased -= 1;
+        sig = vec2<u32>((w3 << 22u) | (w2 >> 10u), w3 >> 10u);
+        rb = (w2 >> 9u) & 1u;
+    }
+
+    if (rb != 0u) {
+        sig = u64_add(sig, vec2<u32>(1u, 0u));
+        if (sig.y >= 0x00200000u) {
+            sig = u64_shr(sig, 1u);
+            exp_unbiased += 1;
+        }
+    }
+
+    let exp_biased = u32(exp_unbiased + 1023);
+    let hi = (sign << 31u) | ((exp_biased & 0x7FFu) << 20u) | (sig.y & 0x000FFFFFu);
+    return vec2<u32>(sig.x, hi);
+}
+
+// 2-multiply 0.5-ULP exact f32 division for mag_u32 in 1..2^24 and k in 1..=10.
+fn fast_f32_div_pow10_u32(sign: u32, mag_u32: u32, k: u32) -> u32 {
+    let b = POW5_BITS[k];
+    let lz = countLeadingZeros(mag_u32);
+    let m_msb = 31u - lz;
+    let m_norm = mag_u32 << lz;
+
+    let p0 = u32_mul_wide(m_norm, R64_W0[k]);
+    let p1 = u32_mul_wide(m_norm, R64_W1[k]);
+    let w1 = p1.x + p0.y;
+    let c1 = select(0u, 1u, w1 < p1.x);
+    let w2 = p1.y + c1;
+
+    var exp_unbiased = i32(m_msb) - i32(b - 1u) - i32(k);
+    var sig: u32;
+    var rb: u32;
+    if ((w2 & 0x80000000u) != 0u) {
+        sig = w2 >> 8u;
+        rb = (w2 >> 7u) & 1u;
+    } else {
+        exp_unbiased -= 1;
+        sig = w2 >> 7u;
+        rb = (w2 >> 6u) & 1u;
+    }
+
+    if (rb != 0u) {
+        sig += 1u;
+        if (sig >= 0x01000000u) {
+            sig = sig >> 1u;
+            exp_unbiased += 1;
+        }
+    }
+
+    let exp_biased = u32(exp_unbiased + 127);
+    return (sign << 31u) | ((exp_biased & 0xFFu) << 23u) | (sig & 0x007FFFFFu);
+}
+
+// General exact IEEE-754 f64 bits for `(-1)^sign * (mag * 2^e2_offset) * 10^exp10`,
+// `mag` in `1..2^53`, `exp10` in `-22..=22`.
 fn exact_scale_pow10_f64(sign: u32, mag: vec2<u32>, e2_offset: i32, exp10: i32) -> vec2<u32> {
     if (u64_is_zero(mag)) {
         return vec2<u32>(0u, sign << 31u);
@@ -451,6 +543,10 @@ fn decimal_to_f64_bits(v_int: vec2<u32>, q: i32) -> vec2<u32> {
     }
     let sign = v_int.y >> 31u;
     let mag = select(v_int, u64_neg(v_int), sign != 0u);
+    // Hot path: 3-multiply 96-bit reciprocal for all u32 magnitudes with q in -13..-1.
+    if (q < 0 && q >= -13 && mag.y == 0u) {
+        return fast_f64_div_pow10_u32(sign, mag.x, u32(-q));
+    }
     return exact_scale_pow10_f64(sign, mag, 0, q);
 }
 
@@ -477,7 +573,6 @@ fn f64_bits_to_f32(bits: vec2<u32>) -> f32 {
         return bitcast<f32>(sign | 0x7F800000u);
     }
 
-    // 53-bit significand with implicit 1 at bit 52.
     let sig53 = vec2<u32>(frac_lo, frac_hi | 0x00100000u);
     if (exp32_signed <= 0) {
         let sub_shift = u32(1 - exp32_signed) + 29u;
@@ -495,7 +590,6 @@ fn f64_bits_to_f32(bits: vec2<u32>) -> f32 {
         return bitcast<f32>(sign | mant);
     }
 
-    // Normal f32: shift right by 29 bits (52 - 23 = 29).
     var mant = ((frac_hi << 3u) | (frac_lo >> 29u)) & 0x007FFFFFu;
     let round_bit = (frac_lo >> 28u) & 1u;
     let sticky = (frac_lo & 0x0FFFFFFFu) != 0u;
@@ -528,8 +622,7 @@ fn f32_bits_to_f64_bits(bits32: u32) -> vec2<u32> {
         if (frac32 == 0u) {
             return vec2<u32>(0u, sign);
         }
-        // Normalize subnormal f32 into normal f64.
-        let lz = countLeadingZeros(frac32) - 8u; // frac32 has bit 22 at lz=1
+        let lz = countLeadingZeros(frac32) - 8u;
         let norm = (frac32 << lz) & 0x007FFFFFu;
         let exp64 = (1023u - 126u) - lz;
         let hi = sign | (exp64 << 20u) | (norm >> 3u);
@@ -542,7 +635,6 @@ fn f32_bits_to_f64_bits(bits32: u32) -> vec2<u32> {
     return vec2<u32>(lo, hi);
 }
 
-// Deterministic prefix computation matching CPU `compute_alpha_pair_f64` / `compute_alpha_pair_f32`.
 struct AlphaPair {
     alpha_sign: i32,
     alpha_scaled: vec2<u32>,
@@ -557,7 +649,6 @@ fn compute_alpha_pair_common(prev_bits: vec2<u32>, q: i32, delta: u32, max_delta
     let frac_hi = prev_bits.y & 0x000FFFFFu;
     let frac_lo = prev_bits.x;
 
-    // Reject NaN, Inf, zero, subnormals (|subnormal * 10^22| < 1e-285 -> truncates to 0), or delta out of bounds.
     if (exp_raw == 0x7FFu || exp_raw == 0u || delta > max_delta) {
         return zero_pair;
     }
@@ -571,7 +662,6 @@ fn compute_alpha_pair_common(prev_bits: vec2<u32>, q: i32, delta: u32, max_delta
     let sig53 = vec2<u32>(frac_lo, frac_hi | 0x00100000u);
     let e2_offset = i32(exp_raw) - 1023 - 52;
 
-    // Check rough exponent bounds before scaling to avoid biased-exp overflow/underflow.
     let approx_exp2 = (i32(exp_raw) - 1023) + (exp10 * 332) / 100;
     if (approx_exp2 > 60 || approx_exp2 < -40) {
         return zero_pair;
@@ -585,7 +675,6 @@ fn compute_alpha_pair_common(prev_bits: vec2<u32>, q: i32, delta: u32, max_delta
 
     let s_sig = vec2<u32>(scaled.x, (scaled.y & 0x000FFFFFu) | 0x00100000u);
     var mag_int: vec2<u32>;
-    // TRUNC_NEAR_EPS = 1e-9; ceil(1e-9 * 2^53) - 1 = 9_007_199.
     let eps_thresh = vec2<u32>(9007199u, 0u);
 
     if (s_exp == -1) {
@@ -615,7 +704,6 @@ fn compute_alpha_pair_common(prev_bits: vec2<u32>, q: i32, delta: u32, max_delta
         return zero_pair;
     }
 
-    // Multiply mag_int * 10^delta and verify < max_exact_int (2^53 for F64, 2^24 for F32).
     let p10 = vec2<u32>(POW10_LO[delta], POW10_HI[delta]);
     let prod = u64_mul_128(mag_int, p10);
     if ((prod.z | prod.w) != 0u || prod.y >= max_exact_hi) {

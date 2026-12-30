@@ -1,31 +1,59 @@
 // Entry point: Fast SSP1 F64 -> VRAM array<f32> direct tensor/chart decode.
-// Single-site decimal reconstruction + single-site f64->f32 conversion + Case-0 bursts
-// eliminates register spills while delivering 0-ULP exact `(v_f64 as f32)` values.
+// Uses 3-multiply 96-bit reciprocal division, single-site f64->f32 conversion, Case-0 bursts,
+// and 32-thread full-warp 128-byte coalesced GDDR6X tile stores.
 
 @group(0) @binding(2)
 var<storage, read_write> out_f32: array<f32>;
 
+// 64 threads * 33 padded stride = 2,112 f32s (8.25 KiB, zero bank conflicts, 32-lane 128B warp flush).
+var<workgroup> tile_f32: array<f32, 2112>;
+var<workgroup> wg_out_off: array<u32, 64>;
+var<workgroup> wg_cnt: array<u32, 64>;
+var<workgroup> wg_max: array<u32, 64>;
+
 @compute @workgroup_size(64)
-fn decode_f64_to_f32(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn decode_f64_to_f32(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+) {
     let idx = gid.x;
-    if (idx >= arrayLength(&descs)) {
-        return;
-    }
-    let d = descs[idx];
-    let n = d.sample_count;
-    if (n == 0u) {
-        return;
+    let lid = lid_v.x;
+    let is_valid = idx < arrayLength(&descs);
+
+    var n: u32 = 0u;
+    var payload_off: u32 = 0u;
+    var prev_bits = vec2<u32>(0u, 0u);
+    var prev_f32: f32 = 0.0;
+
+    if (is_valid) {
+        let d = descs[idx];
+        n = d.sample_count;
+        payload_off = d.payload_byte_off;
+        prev_bits = vec2<u32>(d.first_lo, d.first_hi);
+        prev_f32 = f64_bits_to_f32(prev_bits);
+        wg_out_off[lid] = d.out_offset;
+        wg_cnt[lid] = n;
+        wg_max[lid] = n;
+    } else {
+        wg_out_off[lid] = 0u;
+        wg_cnt[lid] = 0u;
+        wg_max[lid] = 0u;
     }
 
-    let base = d.out_offset;
-    var prev_bits = vec2<u32>(d.first_lo, d.first_hi);
-    var prev_f32 = f64_bits_to_f32(prev_bits);
-    out_f32[base] = prev_f32;
-    if (n == 1u) {
-        return;
-    }
+    workgroupBarrier();
+    if (lid < 32u) { wg_max[lid] = max(wg_max[lid], wg_max[lid + 32u]); }
+    workgroupBarrier();
+    if (lid < 16u) { wg_max[lid] = max(wg_max[lid], wg_max[lid + 16u]); }
+    workgroupBarrier();
+    if (lid < 8u) { wg_max[lid] = max(wg_max[lid], wg_max[lid + 8u]); }
+    workgroupBarrier();
+    if (lid < 4u) { wg_max[lid] = max(wg_max[lid], wg_max[lid + 4u]); }
+    workgroupBarrier();
+    if (lid < 2u) { wg_max[lid] = max(wg_max[lid], wg_max[lid + 2u]); }
+    workgroupBarrier();
+    let max_n = max(wg_max[0], wg_max[1]);
 
-    var br = br_init(d.payload_byte_off);
+    var br = br_init(payload_off);
     var prev_q: i32 = 0;
     var prev_delta: u32 = 0u;
     var prev_alpha_sign: i32 = 0;
@@ -33,85 +61,105 @@ fn decode_f64_to_f32(@builtin(global_invocation_id) gid: vec3<u32>) {
     var ex_el: u32 = 1u;
     var ex_streak: u32 = 0u;
 
-    var i: u32 = 1u;
-    while (i < n) {
-        br_refill(&br);
-        // Fast burst for consecutive Case 0 (`0`) exact bit repeats.
-        let lz = countLeadingZeros(br.acc.y);
-        let zeros = min(n - i, min(lz, br.acc_bits));
-        if (zeros > 0u) {
-            br.acc = u64_shl(br.acc, zeros);
-            br.acc_bits -= zeros;
-            for (var k: u32 = 0u; k < zeros; k += 1u) {
-                out_f32[base + i] = prev_f32;
-                i += 1u;
+    let my_row = lid * 33u;
+    let grp = lid >> 5u;
+    let lane = lid & 31u;
+    let row_start = grp * 32u;
+
+    var i: u32 = 0u;
+    for (var tile_base: u32 = 0u; tile_base < max_n; tile_base += 32u) {
+        if (is_valid && i < n) {
+            let tile_end = min(tile_base + 32u, n);
+            if (i == 0u) {
+                tile_f32[my_row] = prev_f32;
+                i = 1u;
             }
-            continue;
-        }
-
-        // Top bit is 1: consume it.
-        let _b0 = br_read_u32(&br, 1u);
-        var is_decimal = true;
-        var need_alpha = false;
-
-        if (br_read_u32(&br, 1u) == 0u) {
-            // Case 10: reuse (prev_q, prev_delta, prev_alpha).
-        } else if (br_read_u32(&br, 1u) == 0u) {
-            // Case 110: reuse prev_q, new 4-bit delta.
-            prev_delta = br_read_u32(&br, 4u);
-            need_alpha = true;
-        } else if (br_read_u32(&br, 1u) == 0u) {
-            // Case 1110: new 5-bit q + 4-bit delta.
-            prev_q = i32(br_read_u32(&br, 5u)) - 20;
-            prev_delta = br_read_u32(&br, 4u);
-            need_alpha = true;
-        } else {
-            // Case 1111: Exception Handler.
-            is_decimal = false;
-            let max_code = (1u << ex_el) - 1u;
-            let code = br_read_u32(&br, ex_el);
-            if (code == max_code) {
-                prev_bits = br_read_u64(&br, 64u);
-                if (ex_el < 12u) {
-                    ex_el += 1u;
+            while (i < tile_end) {
+                br_refill(&br);
+                let lz = countLeadingZeros(br.acc.y);
+                let zeros = min(tile_end - i, min(lz, br.acc_bits));
+                if (zeros > 0u) {
+                    br.acc = u64_shl(br.acc, zeros);
+                    br.acc_bits -= zeros;
+                    for (var k: u32 = 0u; k < zeros; k += 1u) {
+                        tile_f32[my_row + (i - tile_base)] = prev_f32;
+                        i += 1u;
+                    }
+                    continue;
                 }
-                ex_streak = 0u;
-            } else {
-                let limit = i32(1u << (ex_el - 1u)) - 1;
-                let es = i32(code) - limit;
-                let prev_exp = i32((prev_bits.y >> 20u) & 0x7FFu);
-                let new_exp = u32(prev_exp + es);
-                let sign = br_read_u32(&br, 1u);
-                let frac = br_read_u64(&br, 52u);
-                prev_bits = vec2<u32>(frac.x, (sign << 31u) | ((new_exp & 0x7FFu) << 20u) | (frac.y & 0x000FFFFFu));
-                if (ex_el > 1u) {
-                    if (abs(es) < i32(1u << (ex_el - 2u))) {
-                        ex_streak += 1u;
-                        if (ex_streak > 8u) {
-                            ex_el -= 1u;
+
+                let _b0 = br_read_u32(&br, 1u);
+                var is_decimal = true;
+                var need_alpha = false;
+
+                if (br_read_u32(&br, 1u) == 0u) {
+                    // Case 10: reuse (prev_q, prev_delta, prev_alpha).
+                } else if (br_read_u32(&br, 1u) == 0u) {
+                    prev_delta = br_read_u32(&br, 4u);
+                    need_alpha = true;
+                } else if (br_read_u32(&br, 1u) == 0u) {
+                    prev_q = i32(br_read_u32(&br, 5u)) - 20;
+                    prev_delta = br_read_u32(&br, 4u);
+                    need_alpha = true;
+                } else {
+                    is_decimal = false;
+                    let max_code = (1u << ex_el) - 1u;
+                    let code = br_read_u32(&br, ex_el);
+                    if (code == max_code) {
+                        prev_bits = br_read_u64(&br, 64u);
+                        if (ex_el < 12u) {
+                            ex_el += 1u;
+                        }
+                        ex_streak = 0u;
+                    } else {
+                        let limit = i32(1u << (ex_el - 1u)) - 1;
+                        let es = i32(code) - limit;
+                        let prev_exp = i32((prev_bits.y >> 20u) & 0x7FFu);
+                        let new_exp = u32(prev_exp + es);
+                        let sign = br_read_u32(&br, 1u);
+                        let frac = br_read_u64(&br, 52u);
+                        prev_bits = vec2<u32>(frac.x, (sign << 31u) | ((new_exp & 0x7FFu) << 20u) | (frac.y & 0x000FFFFFu));
+                        if (ex_el > 1u) {
+                            if (abs(es) < i32(1u << (ex_el - 2u))) {
+                                ex_streak += 1u;
+                                if (ex_streak > 8u) {
+                                    ex_el -= 1u;
+                                    ex_streak = 0u;
+                                }
+                            } else {
+                                ex_streak = 0u;
+                            }
+                        } else {
                             ex_streak = 0u;
                         }
-                    } else {
-                        ex_streak = 0u;
                     }
-                } else {
-                    ex_streak = 0u;
                 }
+
+                if (need_alpha) {
+                    let ap = compute_alpha_pair_common(prev_bits, prev_q, prev_delta, 15u, 0x00200000u);
+                    prev_alpha_sign = ap.alpha_sign;
+                    prev_alpha_scaled = ap.alpha_scaled;
+                }
+                if (is_decimal) {
+                    let beta = read_suffix_u64(&br, prev_alpha_sign, prev_delta);
+                    let v_int = u64_add(prev_alpha_scaled, beta);
+                    prev_bits = decimal_to_f64_bits(v_int, prev_q);
+                }
+                prev_f32 = f64_bits_to_f32(prev_bits);
+                tile_f32[my_row + (i - tile_base)] = prev_f32;
+                i += 1u;
             }
         }
 
-        if (need_alpha) {
-            let ap = compute_alpha_pair_common(prev_bits, prev_q, prev_delta, 15u, 0x00200000u);
-            prev_alpha_sign = ap.alpha_sign;
-            prev_alpha_scaled = ap.alpha_scaled;
+        workgroupBarrier();
+        // Cooperative 128-byte coalesced full-warp stores (32 contiguous f32s per warp).
+        let g_idx = tile_base + lane;
+        for (var k: u32 = 0u; k < 32u; k += 1u) {
+            let row = row_start + k;
+            if (g_idx < wg_cnt[row]) {
+                out_f32[wg_out_off[row] + g_idx] = tile_f32[row * 33u + lane];
+            }
         }
-        if (is_decimal) {
-            let beta = read_suffix_u64(&br, prev_alpha_sign, prev_delta);
-            let v_int = u64_add(prev_alpha_scaled, beta);
-            prev_bits = decimal_to_f64_bits(v_int, prev_q);
-        }
-        prev_f32 = f64_bits_to_f32(prev_bits);
-        out_f32[base + i] = prev_f32;
-        i += 1u;
+        workgroupBarrier();
     }
 }

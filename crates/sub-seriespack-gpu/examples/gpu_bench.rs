@@ -65,18 +65,19 @@ fn bench_workload(
     dec: &SspGpuDecoder,
     ts: &[i64],
     channels_f64: &[Vec<f64>],
+    block_samples: u32,
 ) {
     let samples = ts.len();
     let n_ch = channels_f64.len();
     let f64_slices: Vec<&[f64]> = channels_f64.iter().map(Vec::as_slice).collect();
-    let ssp_f64 = pack_f64(ts, &f64_slices, DEFAULT_BLOCK_SAMPLES).expect("pack_f64");
+    let ssp_f64 = pack_f64(ts, &f64_slices, block_samples).expect("pack_f64");
 
     let channels_f32: Vec<Vec<f32>> = channels_f64
         .iter()
         .map(|c| c.iter().map(|&v| v as f32).collect())
         .collect();
     let f32_slices: Vec<&[f32]> = channels_f32.iter().map(Vec::as_slice).collect();
-    let ssp_f32 = pack_f32(ts, &f32_slices, DEFAULT_BLOCK_SAMPLES).expect("pack_f32");
+    let ssp_f32 = pack_f32(ts, &f32_slices, block_samples).expect("pack_f32");
 
     let prep_f64 = prepare_archive(&ssp_f64, true).expect("prepare f64");
     let prep_f32 = prepare_archive(&ssp_f32, true).expect("prepare f32");
@@ -303,8 +304,33 @@ fn main() {
     let dec = SspGpuDecoder::new(&device);
 
     let (ts_1y, ch_1y) = build_multiyear_trace(1);
-    bench_workload("1-Year Telemetry (525,600 × 4 ch)", &device, &queue, &dec, &ts_1y, &ch_1y);
+    bench_workload(
+        "1-Year Telemetry (525,600 × 4 ch, block=1024)",
+        &device,
+        &queue,
+        &dec,
+        &ts_1y,
+        &ch_1y,
+        DEFAULT_BLOCK_SAMPLES,
+    );
 
     let (ts_8y, ch_8y) = build_multiyear_trace(8);
-    bench_workload("Bulk 8-Year Telemetry (4,204,800 × 4 ch)", &device, &queue, &dec, &ts_8y, &ch_8y);
+    bench_workload(
+        "Bulk 8-Year Telemetry (4,204,800 × 4 ch, block=1024)",
+        &device,
+        &queue,
+        &dec,
+        &ts_8y,
+        &ch_8y,
+        DEFAULT_BLOCK_SAMPLES,
+    );
+    bench_workload(
+        "Bulk 8-Year Telemetry High-Occupancy (4,204,800 × 4 ch, block=256)",
+        &device,
+        &queue,
+        &dec,
+        &ts_8y,
+        &ch_8y,
+        256,
+    );
 }

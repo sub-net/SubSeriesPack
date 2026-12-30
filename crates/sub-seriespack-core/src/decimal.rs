@@ -47,6 +47,65 @@ pub const POW10_F64: [f64; 23] = [
     1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
 ];
 
+/// High 53-bit IEEE-754 `f64` reciprocals `RN(1 / 10^k)` for `k in 0..=22`.
+///
+/// Paired with [`RECIP10_LO_F64`] (`106`-bit double-double accuracy), `fma(v, hi[k], v * lo[k])`
+/// is 100% bit-exact identical to `v / POW10_F64[k]` for every exact integer `|v| < 2^53` and
+/// every `k in 1..=20` (no integer divided by odd `5^k` can land on an IEEE-754 half-ULP
+/// midpoint, and `106` bits beats `53 + log2(5^20) < 100` bits with wide margin).
+pub const RECIP10_HI_F64: [f64; 23] = [
+    f64::from_bits(0x3FF0_0000_0000_0000), // 1e0
+    f64::from_bits(0x3FB9_9999_9999_999A), // 1e-1
+    f64::from_bits(0x3F84_7AE1_47AE_147B), // 1e-2
+    f64::from_bits(0x3F50_624D_D2F1_A9FC), // 1e-3
+    f64::from_bits(0x3F1A_36E2_EB1C_432D), // 1e-4
+    f64::from_bits(0x3EE4_F8B5_88E3_68F1), // 1e-5
+    f64::from_bits(0x3EB0_C6F7_A0B5_ED8D), // 1e-6
+    f64::from_bits(0x3E7A_D7F2_9ABC_AF48), // 1e-7
+    f64::from_bits(0x3E45_798E_E230_8C3A), // 1e-8
+    f64::from_bits(0x3E11_2E0B_E826_D695), // 1e-9
+    f64::from_bits(0x3DDB_7CDF_D9D7_BDBB), // 1e-10
+    f64::from_bits(0x3DA5_FD7F_E179_6495), // 1e-11
+    f64::from_bits(0x3D71_9799_812D_EA11), // 1e-12
+    f64::from_bits(0x3D3C_25C2_6849_7682), // 1e-13
+    f64::from_bits(0x3D06_849B_86A1_2B9B), // 1e-14
+    f64::from_bits(0x3CD2_03AF_9EE7_5616), // 1e-15
+    f64::from_bits(0x3C9C_D2B2_97D8_89BC), // 1e-16
+    f64::from_bits(0x3C67_0EF5_4646_D497), // 1e-17
+    f64::from_bits(0x3C32_725D_D1D2_43AC), // 1e-18
+    f64::from_bits(0x3BFD_83C9_4FB6_D2AC), // 1e-19
+    f64::from_bits(0x3BC7_9CA1_0C92_4223), // 1e-20
+    f64::from_bits(0x3B92_E3B4_0A0E_9B4F), // 1e-21
+    f64::from_bits(0x3B5E_3920_1017_5EE6), // 1e-22
+];
+
+/// Low 53-bit correction terms `RN((1 - RECIP10_HI_F64[k] * 10^k) / 10^k)` for `k in 0..=22`.
+pub const RECIP10_LO_F64: [f64; 23] = [
+    f64::from_bits(0x0000_0000_0000_0000), // 1e0
+    f64::from_bits(0xBC59_9999_9999_999A), // 1e-1
+    f64::from_bits(0xBC0E_B851_EB85_1EB8), // 1e-2
+    f64::from_bits(0xBBD8_9374_BC6A_7EFA), // 1e-3
+    f64::from_bits(0xBBB6_A161_E4F7_65FE), // 1e-4
+    f64::from_bits(0xBB8E_E781_83F9_1E64), // 1e-5
+    f64::from_bits(0x3B4B_5A63_F9A4_9C2C), // 1e-6
+    f64::from_bits(0x3B15_E1E9_9483_B023), // 1e-7
+    f64::from_bits(0xBAD0_3023_DF2D_4C94), // 1e-8
+    f64::from_bits(0xBAB3_4674_BFAB_B83B), // 1e-9
+    f64::from_bits(0xBA72_0A54_65DF_8D2C), // 1e-10
+    f64::from_bits(0x3A47_F7BC_7B4D_28AA), // 1e-11
+    f64::from_bits(0x39F9_7F27_F0F6_E886), // 1e-12
+    f64::from_bits(0xB9CE_CD79_A5A0_DF95), // 1e-13
+    f64::from_bits(0x394E_A709_0983_3DE7), // 1e-14
+    f64::from_bits(0xB979_3783_1647_F5A0), // 1e-15
+    f64::from_bits(0x3925_B4C2_EBE6_8799), // 1e-16
+    f64::from_bits(0xB90D_B7B2_080A_3029), // 1e-17
+    f64::from_bits(0xB8D7_C628_066E_8CEE), // 1e-18
+    f64::from_bits(0x388A_52B3_1E9E_3D07), // 1e-19
+    f64::from_bits(0x3867_5447_A5D8_E536), // 1e-20
+    f64::from_bits(0x383F_769F_B7E0_B75E), // 1e-21
+    f64::from_bits(0xB7FA_7566_D9CB_A769), // 1e-22
+];
+
 /// Exact IEEE-754 `f32` powers of 10 for `10^0..=10^10` (all 11 are exact in `f32`).
 pub const POW10_F32: [f32; 11] = [
     1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10,

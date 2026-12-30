@@ -21,7 +21,7 @@ use crate::wire::{
 const MIN_BLOCK_PAYLOAD_HEADER: usize = 24;
 
 /// Decoded multi-channel `f64` time series.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct DecodedSeriesF64 {
     /// Decoded `i64` UTC millisecond timestamps.
     pub timestamps: Vec<i64>,
@@ -30,7 +30,7 @@ pub struct DecodedSeriesF64 {
 }
 
 /// Decoded multi-channel `f32` time series.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct DecodedSeriesF32 {
     /// Decoded `i64` UTC millisecond timestamps.
     pub timestamps: Vec<i64>,
@@ -966,7 +966,6 @@ fn decode_block_timestamps_into(
 
 /// Decodes one `f64` block directly into exact-length output slices (used by both serial and
 /// parallel archive decoders).
-#[cfg(feature = "parallel")]
 fn decode_block_f64_into_slices(
     block_bytes: &[u8],
     channel_count: u32,
@@ -1826,49 +1825,111 @@ impl<'a> SspArchive<'a> {
         usize::try_from(requested.min(max_from_wire)).unwrap_or(0)
     }
 
-    /// Decodes the entire archive as `f64` directly into output vectors (zero per-block copies).
-    pub fn decode_all_f64(&self) -> Result<DecodedSeriesF64, SeriesError> {
+    /// Decodes the entire archive as `f64` into caller-owned reusable buffers, avoiding
+    /// reallocations and OS zero-page faults on steady-state repeated decodes.
+    pub fn decode_all_f64_into(&self, out: &mut DecodedSeriesF64) -> Result<(), SeriesError> {
         if self.header.value_type != ValueType::F64 {
             return Err(SeriesError::InvalidValueType(self.header.value_type as u8));
         }
-        let cap = self.safe_sample_cap(self.header.total_samples);
         let ch_count = self.header.channel_count as usize;
-        let mut timestamps = Vec::with_capacity(cap);
-        let mut channels: Vec<Vec<f64>> = (0..ch_count).map(|_| Vec::with_capacity(cap)).collect();
+        let max_from_wire = (self.data.len() as u64).saturating_mul(8);
+
+        if self.header.total_samples <= max_from_wire {
+            if let Ok(total) = usize::try_from(self.header.total_samples) {
+                out.timestamps.resize(total, 0);
+                out.channels.truncate(ch_count);
+                while out.channels.len() < ch_count {
+                    out.channels.push(Vec::new());
+                }
+                for ch in &mut out.channels {
+                    ch.resize(total, 0.0);
+                }
+
+                let mut ch_slices: Vec<&mut [f64]> =
+                    out.channels.iter_mut().map(Vec::as_mut_slice).collect();
+                let mut off = 0usize;
+                for idx in 0..self.blocks.len() {
+                    let expected_n = self.blocks[idx].sample_count as usize;
+                    let res = self.verified_block_slice(idx).and_then(|block_bytes| {
+                        decode_block_f64_into_slices(
+                            block_bytes,
+                            self.header.channel_count,
+                            &mut out.timestamps,
+                            &mut ch_slices,
+                            off,
+                            expected_n,
+                        )
+                    });
+                    if let Err(e) = res {
+                        drop(ch_slices);
+                        out.timestamps.clear();
+                        for ch in &mut out.channels {
+                            ch.clear();
+                        }
+                        return Err(e);
+                    }
+                    off += expected_n;
+                }
+                return Ok(());
+            }
+        }
+
+        // Adversarial header fallback: reserve only wire-bounded capacity and append block by block.
+        let cap = self.safe_sample_cap(self.header.total_samples);
+        out.timestamps.clear();
+        if out.timestamps.capacity() < cap {
+            out.timestamps.reserve(cap);
+        }
+        out.channels.truncate(ch_count);
+        while out.channels.len() < ch_count {
+            out.channels.push(Vec::with_capacity(cap));
+        }
+        for ch in &mut out.channels {
+            ch.clear();
+            if ch.capacity() < cap {
+                ch.reserve(cap);
+            }
+        }
 
         for idx in 0..self.blocks.len() {
             let block_bytes = self.verified_block_slice(idx)?;
             decode_block_f64_into(
                 block_bytes,
                 self.header.channel_count,
-                &mut timestamps,
-                &mut channels,
+                &mut out.timestamps,
+                &mut out.channels,
             )?;
         }
-
-        Ok(DecodedSeriesF64 {
-            timestamps,
-            channels,
-        })
+        Ok(())
     }
 
-    /// Multi-core parallel `f64` full-archive decoder using zero-dependency `std::thread::scope`.
+    /// Decodes the entire archive as `f64` directly into output vectors (zero per-block copies).
+    pub fn decode_all_f64(&self) -> Result<DecodedSeriesF64, SeriesError> {
+        let mut out = DecodedSeriesF64::default();
+        self.decode_all_f64_into(&mut out)?;
+        Ok(out)
+    }
+
+    /// Multi-core parallel `f64` full-archive decoder writing into caller-owned reusable buffers.
     ///
-    /// Decodes independent blocks directly into disjoint output slices when `block_count >= 4`
-    /// and returns bit-identical output to [`Self::decode_all_f64`].
+    /// Preserves existing capacities (`resize` is a zero-cost no-op when lengths already match,
+    /// eliminating OS zero-page faults and single-threaded `memset` overhead on repeated calls).
     #[cfg(feature = "parallel")]
-    pub fn decode_all_f64_parallel(&self) -> Result<DecodedSeriesF64, SeriesError> {
+    pub fn decode_all_f64_parallel_into(
+        &self,
+        out: &mut DecodedSeriesF64,
+    ) -> Result<(), SeriesError> {
         if self.header.value_type != ValueType::F64 {
             return Err(SeriesError::InvalidValueType(self.header.value_type as u8));
         }
         let num_blocks = self.blocks.len();
         if num_blocks < 4 {
-            return self.decode_all_f64();
+            return self.decode_all_f64_into(out);
         }
         // Guard against adversarial headers claiming more samples than wire bits.
         let max_from_wire = (self.data.len() as u64).saturating_mul(8);
         if self.header.total_samples > max_from_wire {
-            return self.decode_all_f64();
+            return self.decode_all_f64_into(out);
         }
         let total = usize::try_from(self.header.total_samples).map_err(|_| SeriesError::Overflow)?;
         let threads = std::thread::available_parallelism()
@@ -1876,12 +1937,18 @@ impl<'a> SspArchive<'a> {
             .unwrap_or(1)
             .min(num_blocks);
         if threads <= 1 {
-            return self.decode_all_f64();
+            return self.decode_all_f64_into(out);
         }
 
         let ch_count = self.header.channel_count as usize;
-        let mut timestamps = vec![0i64; total];
-        let mut channels: Vec<Vec<f64>> = (0..ch_count).map(|_| vec![0.0f64; total]).collect();
+        out.timestamps.resize(total, 0);
+        out.channels.truncate(ch_count);
+        while out.channels.len() < ch_count {
+            out.channels.push(Vec::new());
+        }
+        for ch in &mut out.channels {
+            ch.resize(total, 0.0);
+        }
 
         // Partition blocks and split output slices into disjoint per-worker mutable regions.
         let mut ranges = Vec::with_capacity(threads);
@@ -1895,8 +1962,9 @@ impl<'a> SspArchive<'a> {
             ranges.push((b_start, b_end, sample_count));
         }
 
-        let mut ts_rest: &mut [i64] = &mut timestamps;
-        let mut ch_rests: Vec<&mut [f64]> = channels.iter_mut().map(Vec::as_mut_slice).collect();
+        let mut ts_rest: &mut [i64] = &mut out.timestamps;
+        let mut ch_rests: Vec<&mut [f64]> =
+            out.channels.iter_mut().map(Vec::as_mut_slice).collect();
         let mut work_items = Vec::with_capacity(threads);
         for (b_start, b_end, count) in ranges {
             let (ts_chunk, next_ts) = ts_rest.split_at_mut(count);
@@ -1942,13 +2010,27 @@ impl<'a> SspArchive<'a> {
         });
 
         for r in results {
-            r?;
+            if let Err(e) = r {
+                out.timestamps.clear();
+                for ch in &mut out.channels {
+                    ch.clear();
+                }
+                return Err(e);
+            }
         }
 
-        Ok(DecodedSeriesF64 {
-            timestamps,
-            channels,
-        })
+        Ok(())
+    }
+
+    /// Multi-core parallel `f64` full-archive decoder using zero-dependency `std::thread::scope`.
+    ///
+    /// Decodes independent blocks directly into disjoint output slices when `block_count >= 4`
+    /// and returns bit-identical output to [`Self::decode_all_f64`].
+    #[cfg(feature = "parallel")]
+    pub fn decode_all_f64_parallel(&self) -> Result<DecodedSeriesF64, SeriesError> {
+        let mut out = DecodedSeriesF64::default();
+        self.decode_all_f64_parallel_into(&mut out)?;
+        Ok(out)
     }
 
     /// Decodes the entire archive as `f32` directly into output vectors (zero per-block copies).
@@ -1977,24 +2059,28 @@ impl<'a> SspArchive<'a> {
         })
     }
 
-    /// Seeks and decodes all `f64` rows with timestamps in inclusive `[t_start_ms, t_end_ms]`.
-    ///
-    /// Uses `O(log B)` binary search on monotonic archives and decodes interior blocks directly
-    /// into the output vectors without intermediate allocations.
-    pub fn decode_range_f64(
+    /// Seeks and decodes all `f64` rows with timestamps in inclusive `[t_start_ms, t_end_ms]`
+    /// directly into caller-owned reusable buffers, preserving existing capacities across calls.
+    pub fn decode_range_f64_into(
         &self,
         t_start_ms: i64,
         t_end_ms: i64,
-    ) -> Result<DecodedSeriesF64, SeriesError> {
+        out: &mut DecodedSeriesF64,
+    ) -> Result<(), SeriesError> {
         if self.header.value_type != ValueType::F64 {
             return Err(SeriesError::InvalidValueType(self.header.value_type as u8));
         }
         let ch_count = self.header.channel_count as usize;
+        out.timestamps.clear();
+        out.channels.truncate(ch_count);
+        while out.channels.len() < ch_count {
+            out.channels.push(Vec::new());
+        }
+        for ch in &mut out.channels {
+            ch.clear();
+        }
         if t_start_ms > t_end_ms || self.blocks.is_empty() {
-            return Ok(DecodedSeriesF64 {
-                timestamps: Vec::new(),
-                channels: (0..ch_count).map(|_| Vec::new()).collect(),
-            });
+            return Ok(());
         }
 
         let indices = self.overlapping_block_indices(t_start_ms, t_end_ms);
@@ -2003,8 +2089,15 @@ impl<'a> SspArchive<'a> {
             .map(|&i| self.blocks[i].sample_count as u64)
             .sum();
         let cap = self.safe_sample_cap(est);
-        let mut timestamps = Vec::with_capacity(cap);
-        let mut channels: Vec<Vec<f64>> = (0..ch_count).map(|_| Vec::with_capacity(cap)).collect();
+        if out.timestamps.capacity() < cap {
+            out.timestamps.reserve(cap);
+        }
+        for ch in &mut out.channels {
+            if ch.capacity() < cap {
+                ch.reserve(cap);
+            }
+        }
+
         let mut tmp_ts = Vec::new();
         let mut tmp_ch: Vec<Vec<f64>> = Vec::new();
 
@@ -2015,8 +2108,8 @@ impl<'a> SspArchive<'a> {
                 decode_block_f64_into(
                     block_bytes,
                     self.header.channel_count,
-                    &mut timestamps,
-                    &mut channels,
+                    &mut out.timestamps,
+                    &mut out.channels,
                 )?;
             } else {
                 if tmp_ch.is_empty() {
@@ -2035,19 +2128,30 @@ impl<'a> SspArchive<'a> {
                 )?;
                 for (i, &t) in tmp_ts.iter().enumerate() {
                     if t >= t_start_ms && t <= t_end_ms {
-                        timestamps.push(t);
+                        out.timestamps.push(t);
                         for c in 0..ch_count {
-                            channels[c].push(tmp_ch[c][i]);
+                            out.channels[c].push(tmp_ch[c][i]);
                         }
                     }
                 }
             }
         }
 
-        Ok(DecodedSeriesF64 {
-            timestamps,
-            channels,
-        })
+        Ok(())
+    }
+
+    /// Seeks and decodes all `f64` rows with timestamps in inclusive `[t_start_ms, t_end_ms]`.
+    ///
+    /// Uses `O(log B)` binary search on monotonic archives and decodes interior blocks directly
+    /// into the output vectors without intermediate allocations.
+    pub fn decode_range_f64(
+        &self,
+        t_start_ms: i64,
+        t_end_ms: i64,
+    ) -> Result<DecodedSeriesF64, SeriesError> {
+        let mut out = DecodedSeriesF64::default();
+        self.decode_range_f64_into(t_start_ms, t_end_ms, &mut out)?;
+        Ok(out)
     }
 
     /// Multi-core parallel range decoder for `f64` archives using `std::thread::scope`.

@@ -17,7 +17,9 @@ use std::io::{self, Write};
 use std::process;
 use std::time::Instant;
 
-use sub_seriespack_core::{pack_f64, pack_f64_parallel, SspArchive, DEFAULT_BLOCK_SAMPLES};
+use sub_seriespack_core::{
+    pack_f64, pack_f64_parallel, DecodedSeriesF64, SspArchive, DEFAULT_BLOCK_SAMPLES,
+};
 
 use codecs::{all_column_codecs, ValueCodec};
 use synth::{
@@ -201,9 +203,9 @@ fn bench_profile(
     let raw_value_bytes = total_values * 8;
     let ch_slices: Vec<&[f64]> = trace.channels.iter().map(Vec::as_slice).collect();
 
-    let mut rows = Vec::with_capacity(codecs.len() + 3);
+    let mut rows = Vec::with_capacity(codecs.len() + 5);
 
-    // 1. SubSeriesPack SSP1 (single-core warm/full + zero-dep multi-core parallel).
+    // 1. SubSeriesPack SSP1 (single-core warm/full + zero-dep multi-core parallel + reuse).
     let ssp_bytes =
         pack_f64(&trace.exact_timestamps_ms, &ch_slices, block_samples).map_err(|e| e.to_string())?;
     let ssp_par_bytes = pack_f64_parallel(&trace.exact_timestamps_ms, &ch_slices, block_samples)
@@ -222,6 +224,27 @@ fn bench_profile(
         "SubSeriesPack (SSP1 parallel)",
         &trace.channels,
         &ssp_par_decoded.channels,
+    )?;
+
+    // Pre-allocate reusable output buffers for zero-page-fault steady-state decode timing.
+    let mut reuse_serial = DecodedSeriesF64::default();
+    ssp_arch
+        .decode_all_f64_into(&mut reuse_serial)
+        .map_err(|e| e.to_string())?;
+    verify_channels_bit_exact(
+        "SubSeriesPack (SSP1 warm, reuse)",
+        &trace.channels,
+        &reuse_serial.channels,
+    )?;
+
+    let mut reuse_parallel = DecodedSeriesF64::default();
+    ssp_arch
+        .decode_all_f64_parallel_into(&mut reuse_parallel)
+        .map_err(|e| e.to_string())?;
+    verify_channels_bit_exact(
+        "SubSeriesPack (SSP1 parallel, reuse)",
+        &trace.channels,
+        &reuse_parallel.channels,
     )?;
 
     // Exact per-channel value bits/value via single-channel SSP1 bit_stats.
@@ -250,6 +273,12 @@ fn bench_profile(
         let d = ssp_arch.decode_all_f64().expect("ssp warm decode");
         black_box(d.timestamps.len());
     });
+    let ssp_dec_warm_reuse_ms = median_ms(warmup, rounds, || {
+        ssp_arch
+            .decode_all_f64_into(&mut reuse_serial)
+            .expect("ssp warm reuse decode");
+        black_box(reuse_serial.timestamps.len());
+    });
     let ssp_par_enc_ms = median_ms(warmup, rounds, || {
         let b = pack_f64_parallel(&trace.exact_timestamps_ms, &ch_slices, block_samples)
             .expect("ssp parallel pack");
@@ -261,7 +290,22 @@ fn bench_profile(
             .expect("ssp parallel decode");
         black_box(d.timestamps.len());
     });
+    let ssp_par_dec_reuse_ms = median_ms(warmup, rounds, || {
+        ssp_arch
+            .decode_all_f64_parallel_into(&mut reuse_parallel)
+            .expect("ssp parallel reuse decode");
+        black_box(reuse_parallel.timestamps.len());
+    });
 
+    rows.push(RowResult {
+        codec: "SubSeriesPack (SSP1 parallel, reuse)",
+        bpv_geomean: ssp_bpv_geo,
+        bpv_combined: ssp_bpv_comb,
+        ratio: 64.0 / ssp_bpv_comb,
+        encode_mb_s: (raw_value_bytes as f64) / (ssp_par_enc_ms * 1_000.0),
+        decode_mb_s: (raw_value_bytes as f64) / (ssp_par_dec_reuse_ms * 1_000.0),
+        bit_exact: true,
+    });
     rows.push(RowResult {
         codec: "SubSeriesPack (SSP1 parallel)",
         bpv_geomean: ssp_bpv_geo,
@@ -269,6 +313,15 @@ fn bench_profile(
         ratio: 64.0 / ssp_bpv_comb,
         encode_mb_s: (raw_value_bytes as f64) / (ssp_par_enc_ms * 1_000.0),
         decode_mb_s: (raw_value_bytes as f64) / (ssp_par_dec_ms * 1_000.0),
+        bit_exact: true,
+    });
+    rows.push(RowResult {
+        codec: "SubSeriesPack (SSP1 warm, reuse)",
+        bpv_geomean: ssp_bpv_geo,
+        bpv_combined: ssp_bpv_comb,
+        ratio: 64.0 / ssp_bpv_comb,
+        encode_mb_s: (raw_value_bytes as f64) / (ssp_enc_ms * 1_000.0),
+        decode_mb_s: (raw_value_bytes as f64) / (ssp_dec_warm_reuse_ms * 1_000.0),
         bit_exact: true,
     });
     rows.push(RowResult {

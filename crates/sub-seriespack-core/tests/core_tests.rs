@@ -1081,3 +1081,283 @@ fn simd_kernels_match_scalar_bit_for_bit() {
         assert_eq!(last, cur);
     }
 }
+
+#[cfg(feature = "simd")]
+#[test]
+fn fma_double_double_div_pow10_is_bit_exact_across_all_k_and_200k_values() {
+    use sub_seriespack_core::decimal::POW10_F64;
+    use sub_seriespack_core::simd::{convert_i64_scaled_f64, fma_div_pow10_f64};
+
+    let mut pow5 = 1i64;
+    for (k, &scale) in POW10_F64.iter().enumerate().take(21).skip(1) {
+        pow5 = pow5.saturating_mul(5);
+
+        // Boundary and critical integer magnitudes: 0, +-1, +-5^k, +-(5^k +- 1),
+        // near +-2^51, near +-(2^52 - 1), and near +-(2^53 - 1).
+        let mut edges = vec![
+            0i64,
+            1,
+            -1,
+            2,
+            -2,
+            3,
+            -3,
+            10,
+            -10,
+            (1i64 << 51) - 1,
+            -(1i64 << 51) + 1,
+            -(1i64 << 51),
+            (1i64 << 51),
+            (1i64 << 52) - 1,
+            -(1i64 << 52) + 1,
+            (1i64 << 52) - 2,
+            -(1i64 << 52) + 2,
+            (1i64 << 53) - 1,
+            -(1i64 << 53) + 1,
+        ];
+        if pow5 < (1i64 << 52) {
+            for d in [-2i64, -1, 0, 1, 2] {
+                let p = pow5 + d;
+                edges.push(p);
+                edges.push(-p);
+                if p.saturating_mul(2) < (1i64 << 52) {
+                    edges.push(p * 2);
+                    edges.push(-p * 2);
+                }
+            }
+        }
+        for &v_int in &edges {
+            let vf = v_int as f64;
+            let got = fma_div_pow10_f64(vf, k);
+            let expected = vf / scale;
+            assert_eq!(
+                got.to_bits(),
+                expected.to_bits(),
+                "fma_div_pow10_f64 edge mismatch k={k} v_int={v_int}"
+            );
+        }
+
+        // Also check 4-wide vector convert_i64_scaled_f64 on magic-bias-safe subset.
+        let safe_edges: Vec<i64> = edges
+            .iter()
+            .copied()
+            .filter(|&v| sub_seriespack_core::simd::fits_magic_bias_i64(v))
+            .collect();
+        let mut dst = vec![0.0f64; safe_edges.len()];
+        convert_i64_scaled_f64(&safe_edges, -(k as i8), &mut dst);
+        for (&v_int, &got) in safe_edges.iter().zip(dst.iter()) {
+            let expected = (v_int as f64) / scale;
+            assert_eq!(
+                got.to_bits(),
+                expected.to_bits(),
+                "convert_i64_scaled_f64 FMA edge mismatch k={k} v_int={v_int}"
+            );
+        }
+    }
+
+    // 200,000 random 52-bit signed integers spread across all k in 1..=20 (10,000 per k).
+    let mut rng = Rng64::new(0xF3A0_106B_2026_1234u64);
+    let mut batch_in = [0i64; 16];
+    let mut batch_out = [0.0f64; 16];
+    for (k, &scale) in POW10_F64.iter().enumerate().take(21).skip(1) {
+        for _ in 0..625 {
+            // 625 * 16 = 10,000 samples per k => 200,000 total samples.
+            for slot in &mut batch_in {
+                let raw = rng.next_u64();
+                // Mix full 52-bit signed range and smaller magnitudes.
+                let mag = if (raw & 3) == 0 {
+                    (raw >> 2) & ((1u64 << 24) - 1)
+                } else {
+                    (raw >> 2) & ((1u64 << 52) - 1)
+                };
+                *slot = if (raw >> 63) != 0 {
+                    -(mag as i64)
+                } else {
+                    mag as i64
+                };
+            }
+            for &v_int in &batch_in {
+                let vf = v_int as f64;
+                let got = fma_div_pow10_f64(vf, k);
+                let expected = vf / scale;
+                assert_eq!(
+                    got.to_bits(),
+                    expected.to_bits(),
+                    "fma_div_pow10_f64 random mismatch k={k} v_int={v_int}"
+                );
+            }
+            // Also exercise vectorized convert_i64_scaled_f64 on |v| < 2^51.
+            let mut safe_in = batch_in;
+            for v in &mut safe_in {
+                *v >>= 1;
+            }
+            convert_i64_scaled_f64(&safe_in, -(k as i8), &mut batch_out);
+            for (&v_int, &got) in safe_in.iter().zip(batch_out.iter()) {
+                let expected = (v_int as f64) / scale;
+                assert_eq!(
+                    got.to_bits(),
+                    expected.to_bits(),
+                    "convert_i64_scaled_f64 random mismatch k={k} v_int={v_int}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "simd")]
+#[test]
+fn crc32c_three_way_pclmul_matches_scalar_across_lengths_alignments_and_chunks() {
+    use sub_seriespack_core::Crc32cHasher;
+
+    let mut rng = Rng64::new(0xC3C3_2C32_2026_9999u64);
+    let mut data = vec![0u8; 65_552];
+    for b in &mut data {
+        *b = (rng.next_u64() & 0xFF) as u8;
+    }
+
+    // 1. Every length 0..=4096 plus boundary/large lengths up to 65,536.
+    let mut lengths: Vec<usize> = (0..=4096).collect();
+    lengths.extend_from_slice(&[
+        4097, 6143, 6144, 6145, 8192, 9216, 12_288, 16_384, 32_767, 32_768, 32_769, 65_535, 65_536,
+    ]);
+    for &len in &lengths {
+        let mut h = Crc32cHasher::new();
+        h.update_scalar(&data[..len]);
+        let scalar = h.finalize();
+        let hw = crc32c(&data[..len]);
+        assert_eq!(hw, scalar, "crc32c 3-way mismatch at len={len}");
+    }
+
+    // 2. Arbitrary pointer alignments (offsets 0..16) across key threshold sizes.
+    for align in 0usize..16 {
+        for &len in &[
+            0usize, 1, 7, 8, 31, 32, 383, 384, 385, 767, 768, 769, 3071, 3072, 3073, 6528, 65_536,
+        ] {
+            let slice = &data[align..align + len];
+            let mut h = Crc32cHasher::new();
+            h.update_scalar(slice);
+            assert_eq!(
+                crc32c(slice),
+                h.finalize(),
+                "crc32c alignment mismatch align={align} len={len}"
+            );
+        }
+    }
+
+    // 3. Multi-chunk incremental hashing with heterogeneous chunk sizes.
+    let chunk_pattern = [1usize, 7, 13, 383, 384, 385, 1023, 3071, 3072, 3073, 4096, 19];
+    let mut h_hw = Crc32cHasher::new();
+    let mut h_sc = Crc32cHasher::new();
+    let mut pos = 0usize;
+    let mut pat_idx = 0usize;
+    while pos < 65_536 {
+        let step = chunk_pattern[pat_idx % chunk_pattern.len()].min(65_536 - pos);
+        h_hw.update(&data[pos..pos + step]);
+        h_sc.update_scalar(&data[pos..pos + step]);
+        pos += step;
+        pat_idx += 1;
+    }
+    assert_eq!(h_hw.finalize(), h_sc.finalize());
+    assert_eq!(h_hw.finalize(), crc32c(&data[..65_536]));
+}
+
+#[test]
+fn decode_into_reusable_buffers_preserve_capacity_and_match_allocating_api() {
+    use sub_seriespack_core::DecodedSeriesF64;
+
+    let n = 6_000usize;
+    let mut rng = Rng64::new(0xBEEF_5EED_2026_7777u64);
+    let ts: Vec<i64> = (0..n).map(|i| 1_735_689_600_000i64 + (i as i64) * 1000).collect();
+    let ch0: Vec<f64> = (0..n)
+        .map(|i| 20.0 + ((i % 200) as f64) * 0.01)
+        .collect();
+    let ch1: Vec<f64> = (0..n)
+        .map(|_| ((rng.next_i64_range(-10_000, 10_000)) as f64) / 1000.0)
+        .collect();
+
+    let packed = pack_f64(&ts, &[&ch0, &ch1], 256).unwrap();
+    let archive = SspArchive::open(&packed).unwrap();
+    let expected = archive.decode_all_f64().unwrap();
+
+    // 1. decode_all_f64_into: first decode allocates; second reuses exact pointers & capacities.
+    let mut reuse = DecodedSeriesF64::default();
+    archive.decode_all_f64_into(&mut reuse).unwrap();
+    assert_eq!(reuse.timestamps, expected.timestamps);
+    for c in 0..2 {
+        assert_eq!(reuse.channels[c].len(), n);
+        for i in 0..n {
+            assert_eq!(reuse.channels[c][i].to_bits(), expected.channels[c][i].to_bits());
+        }
+    }
+    let ts_ptr = reuse.timestamps.as_ptr();
+    let ch0_ptr = reuse.channels[0].as_ptr();
+    let ch1_ptr = reuse.channels[1].as_ptr();
+
+    archive.decode_all_f64_into(&mut reuse).unwrap();
+    assert_eq!(reuse.timestamps.as_ptr(), ts_ptr, "timestamps buffer reallocated");
+    assert_eq!(reuse.channels[0].as_ptr(), ch0_ptr, "ch0 buffer reallocated");
+    assert_eq!(reuse.channels[1].as_ptr(), ch1_ptr, "ch1 buffer reallocated");
+    assert_eq!(reuse.timestamps, expected.timestamps);
+
+    // 2. decode_range_f64_into: reuses the same buffers without shrinking/reallocating.
+    let t_start = ts[500];
+    let t_end = ts[4_500];
+    let expected_range = archive.decode_range_f64(t_start, t_end).unwrap();
+    archive
+        .decode_range_f64_into(t_start, t_end, &mut reuse)
+        .unwrap();
+    assert_eq!(reuse.timestamps.as_ptr(), ts_ptr, "range reallocated timestamps");
+    assert_eq!(reuse.channels[0].as_ptr(), ch0_ptr, "range reallocated ch0");
+    assert_eq!(reuse.timestamps, expected_range.timestamps);
+    for c in 0..2 {
+        for i in 0..expected_range.timestamps.len() {
+            assert_eq!(
+                reuse.channels[c][i].to_bits(),
+                expected_range.channels[c][i].to_bits()
+            );
+        }
+    }
+
+    // 3. Empty range clears lengths while preserving buffer capacity.
+    let past_end = ts[n - 1];
+    archive
+        .decode_range_f64_into(past_end + 10_000, past_end + 20_000, &mut reuse)
+        .unwrap();
+    assert!(reuse.timestamps.is_empty());
+    assert!(reuse.channels[0].is_empty());
+    assert!(reuse.timestamps.capacity() >= n);
+
+    // 4. Parallel decode_all_f64_parallel_into reuses exact buffers bit-for-bit.
+    #[cfg(feature = "parallel")]
+    {
+        archive.decode_all_f64_parallel_into(&mut reuse).unwrap();
+        assert_eq!(reuse.timestamps.as_ptr(), ts_ptr, "parallel_into reallocated timestamps");
+        assert_eq!(reuse.channels[0].as_ptr(), ch0_ptr, "parallel_into reallocated ch0");
+        assert_eq!(reuse.channels[1].as_ptr(), ch1_ptr, "parallel_into reallocated ch1");
+        assert_eq!(reuse.timestamps, expected.timestamps);
+        for c in 0..2 {
+            for i in 0..n {
+                assert_eq!(
+                    reuse.channels[c][i].to_bits(),
+                    expected.channels[c][i].to_bits()
+                );
+            }
+        }
+    }
+
+    // 5. Corrupted archive clears partial output on error while keeping buffer reusable.
+    let mut bad = packed.clone();
+    let mid = bad.len() / 2;
+    bad[mid] ^= 0xFF;
+    if let Ok(bad_arch) = SspArchive::open(&bad) {
+        assert!(bad_arch.decode_all_f64_into(&mut reuse).is_err());
+        assert!(reuse.timestamps.is_empty());
+        assert!(reuse.channels.iter().all(Vec::is_empty));
+        #[cfg(feature = "parallel")]
+        {
+            assert!(bad_arch.decode_all_f64_parallel_into(&mut reuse).is_err());
+            assert!(reuse.timestamps.is_empty());
+            assert!(reuse.channels.iter().all(Vec::is_empty));
+        }
+    }
+}

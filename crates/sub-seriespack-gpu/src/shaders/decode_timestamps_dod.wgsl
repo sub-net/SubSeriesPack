@@ -1,5 +1,6 @@
 // Entry point: 100% bit-exact SSP1 Delta-of-Delta i64 UTC ms timestamps -> VRAM array<vec2<u32>>.
-// Pure baseline WGSL (Capabilities::empty()), 1 thread per independent SSP1 block.
+// Pure baseline WGSL (Capabilities::empty()), aligned bitstream refills, and
+// 128-byte coalesced GDDR6X shared-memory tile writes.
 
 struct BlockTsDesc {
     payload_byte_off: u32,
@@ -20,6 +21,12 @@ var<storage, read> descs: array<BlockTsDesc>;
 
 @group(0) @binding(2)
 var<storage, read_write> out_ts: array<vec2<u32>>;
+
+var<workgroup> tile_lo: array<u32, 1088>;
+var<workgroup> tile_hi: array<u32, 1088>;
+var<workgroup> wg_out_off: array<u32, 64>;
+var<workgroup> wg_cnt: array<u32, 64>;
+var<workgroup> wg_max: array<u32, 64>;
 
 fn u64_add(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
     let lo = a.x + b.x;
@@ -51,7 +58,7 @@ fn zigzag_decode_u64(zz: vec2<u32>) -> vec2<u32> {
 }
 
 struct BitCursor {
-    byte_pos: u32,
+    word_pos: u32,
     word_len: u32,
     acc: vec2<u32>,
     acc_bits: u32,
@@ -64,22 +71,24 @@ fn bswap32(x: u32) -> u32 {
         | ((x & 0xFF000000u) >> 24u);
 }
 
-fn load_be_u32(byte_pos: u32, word_len: u32) -> u32 {
-    let wi = byte_pos >> 2u;
-    let rem = byte_pos & 3u;
-    let w0 = select(0u, ssp_words[wi], wi < word_len);
-    if (rem == 0u) {
-        return bswap32(w0);
-    }
-    let w1 = select(0u, ssp_words[wi + 1u], wi + 1u < word_len);
-    let sh = rem << 3u;
-    return bswap32((w0 >> sh) | (w1 << (32u - sh)));
+fn br_init(byte_offset: u32) -> BitCursor {
+    var c: BitCursor;
+    let wl = arrayLength(&ssp_words);
+    let wi = byte_offset >> 2u;
+    let rem = byte_offset & 3u;
+    let w0 = bswap32(select(0u, ssp_words[wi], wi < wl));
+    c.word_pos = wi + 1u;
+    c.word_len = wl;
+    c.acc = vec2<u32>(0u, w0 << (rem << 3u));
+    c.acc_bits = (4u - rem) << 3u;
+    return c;
 }
 
 fn br_refill(c: ptr<function, BitCursor>) {
     if ((*c).acc_bits <= 32u) {
-        let w = load_be_u32((*c).byte_pos, (*c).word_len);
-        (*c).byte_pos += 4u;
+        let wp = (*c).word_pos;
+        let w = bswap32(select(0u, ssp_words[wp], wp < (*c).word_len));
+        (*c).word_pos = wp + 1u;
         let shift = 32u - (*c).acc_bits;
         let added = u64_shl(vec2<u32>(w, 0u), shift);
         (*c).acc = vec2<u32>((*c).acc.x | added.x, (*c).acc.y | added.y);
@@ -105,75 +114,122 @@ fn br_read_u64(c: ptr<function, BitCursor>, n: u32) -> vec2<u32> {
 }
 
 @compute @workgroup_size(64)
-fn decode_timestamps_dod(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn decode_timestamps_dod(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+) {
     let idx = gid.x;
-    if (idx >= arrayLength(&descs)) {
-        return;
-    }
-    let d = descs[idx];
-    let n = d.sample_count;
-    if (n == 0u) {
-        return;
+    let lid = lid_v.x;
+    let is_valid = idx < arrayLength(&descs);
+
+    var n: u32 = 0u;
+    var payload_off: u32 = 0u;
+    var t0 = vec2<u32>(0u, 0u);
+    var delta = vec2<u32>(0u, 0u);
+
+    if (is_valid) {
+        let d = descs[idx];
+        n = d.sample_count;
+        payload_off = d.payload_byte_off;
+        t0 = vec2<u32>(d.t0_lo, d.t0_hi);
+        delta = vec2<u32>(d.dt0_lo, d.dt0_hi);
+        wg_out_off[lid] = d.out_offset;
+        wg_cnt[lid] = n;
+        wg_max[lid] = n;
+    } else {
+        wg_out_off[lid] = 0u;
+        wg_cnt[lid] = 0u;
+        wg_max[lid] = 0u;
     }
 
-    let base = d.out_offset;
-    let t0 = vec2<u32>(d.t0_lo, d.t0_hi);
-    out_ts[base] = t0;
-    if (n == 1u) {
-        return;
-    }
+    workgroupBarrier();
+    if (lid < 32u) { wg_max[lid] = max(wg_max[lid], wg_max[lid + 32u]); }
+    workgroupBarrier();
+    if (lid < 16u) { wg_max[lid] = max(wg_max[lid], wg_max[lid + 16u]); }
+    workgroupBarrier();
+    if (lid < 8u) { wg_max[lid] = max(wg_max[lid], wg_max[lid + 8u]); }
+    workgroupBarrier();
+    if (lid < 4u) { wg_max[lid] = max(wg_max[lid], wg_max[lid + 4u]); }
+    workgroupBarrier();
+    if (lid < 2u) { wg_max[lid] = max(wg_max[lid], wg_max[lid + 2u]); }
+    workgroupBarrier();
+    let max_n = max(wg_max[0], wg_max[1]);
 
-    var delta = vec2<u32>(d.dt0_lo, d.dt0_hi);
-    var ts = u64_add(t0, delta);
-    out_ts[base + 1u] = ts;
-    if (n == 2u) {
-        return;
-    }
+    var br = br_init(payload_off);
+    var ts = t0;
 
-    var br: BitCursor;
-    br.byte_pos = d.payload_byte_off;
-    br.word_len = arrayLength(&ssp_words);
-    br.acc = vec2<u32>(0u, 0u);
-    br.acc_bits = 0u;
+    let my_row = lid * 17u;
+    let grp = lid >> 4u;
+    let lane = lid & 15u;
+    let row_start = grp * 16u;
 
-    var i: u32 = 2u;
-    while (i < n) {
-        br_refill(&br);
-        // Fast burst for consecutive `0` (dod == 0) bits in top 32 bits!
-        let lz = countLeadingZeros(br.acc.y);
-        let max_burst = min(n - i, min(lz, br.acc_bits));
-        if (max_burst > 0u) {
-            br.acc = u64_shl(br.acc, max_burst);
-            br.acc_bits -= max_burst;
-            for (var k: u32 = 0u; k < max_burst; k += 1u) {
+    var i: u32 = 0u;
+    for (var tile_base: u32 = 0u; tile_base < max_n; tile_base += 16u) {
+        if (is_valid && i < n) {
+            let tile_end = min(tile_base + 16u, n);
+            if (i == 0u) {
+                tile_lo[my_row] = ts.x;
+                tile_hi[my_row] = ts.y;
+                i = 1u;
+            }
+            if (i == 1u && i < tile_end) {
+                ts = u64_add(t0, delta);
+                tile_lo[my_row + 1u] = ts.x;
+                tile_hi[my_row + 1u] = ts.y;
+                i = 2u;
+            }
+            while (i < tile_end) {
+                br_refill(&br);
+                let lz = countLeadingZeros(br.acc.y);
+                let max_burst = min(tile_end - i, min(lz, br.acc_bits));
+                if (max_burst > 0u) {
+                    br.acc = u64_shl(br.acc, max_burst);
+                    br.acc_bits -= max_burst;
+                    for (var k: u32 = 0u; k < max_burst; k += 1u) {
+                        ts = u64_add(ts, delta);
+                        let slot = my_row + (i - tile_base);
+                        tile_lo[slot] = ts.x;
+                        tile_hi[slot] = ts.y;
+                        i += 1u;
+                    }
+                    continue;
+                }
+
+                let _b0 = br_read_u32(&br, 1u);
+                var dod = vec2<u32>(0u, 0u);
+                if (br_read_u32(&br, 1u) == 0u) {
+                    let p = i32(br_read_u32(&br, 7u)) - 63;
+                    dod = i32_to_u64(p);
+                } else if (br_read_u32(&br, 1u) == 0u) {
+                    let p = i32(br_read_u32(&br, 9u)) - 255;
+                    dod = i32_to_u64(p);
+                } else if (br_read_u32(&br, 1u) == 0u) {
+                    let p = i32(br_read_u32(&br, 12u)) - 2047;
+                    dod = i32_to_u64(p);
+                } else {
+                    let code = br_read_u32(&br, 6u);
+                    let bit_len = code + 12u;
+                    let zz = br_read_u64(&br, bit_len);
+                    dod = zigzag_decode_u64(zz);
+                }
+                delta = u64_add(delta, dod);
                 ts = u64_add(ts, delta);
-                out_ts[base + i] = ts;
+                let slot = my_row + (i - tile_base);
+                tile_lo[slot] = ts.x;
+                tile_hi[slot] = ts.y;
                 i += 1u;
             }
-            continue;
         }
 
-        // First bit is 1: consume it and check prefix bucket.
-        let _b0 = br_read_u32(&br, 1u);
-        var dod = vec2<u32>(0u, 0u);
-        if (br_read_u32(&br, 1u) == 0u) {
-            let p = i32(br_read_u32(&br, 7u)) - 63;
-            dod = i32_to_u64(p);
-        } else if (br_read_u32(&br, 1u) == 0u) {
-            let p = i32(br_read_u32(&br, 9u)) - 255;
-            dod = i32_to_u64(p);
-        } else if (br_read_u32(&br, 1u) == 0u) {
-            let p = i32(br_read_u32(&br, 12u)) - 2047;
-            dod = i32_to_u64(p);
-        } else {
-            let code = br_read_u32(&br, 6u);
-            let bit_len = code + 12u;
-            let zz = br_read_u64(&br, bit_len);
-            dod = zigzag_decode_u64(zz);
+        workgroupBarrier();
+        let g_idx = tile_base + lane;
+        for (var k: u32 = 0u; k < 16u; k += 1u) {
+            let row = row_start + k;
+            if (g_idx < wg_cnt[row]) {
+                let src = row * 17u + lane;
+                out_ts[wg_out_off[row] + g_idx] = vec2<u32>(tile_lo[src], tile_hi[src]);
+            }
         }
-        delta = u64_add(delta, dod);
-        ts = u64_add(ts, delta);
-        out_ts[base + i] = ts;
-        i += 1u;
+        workgroupBarrier();
     }
 }
