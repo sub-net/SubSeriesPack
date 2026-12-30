@@ -1,0 +1,739 @@
+//! Comprehensive bit-exact, edge-case, seek-equivalence, and adversarial tests for `sub-seriespack-core`.
+
+use sub_seriespack_core::{
+    crc32c, flatten_minmax_bins, pack_f32, pack_f64, zigzag_decode_i64, zigzag_encode_i64,
+    BitReader, BitWriter, BlockWriter, DeXorDecoderF32, DeXorDecoderF64, DeXorEncoderF32,
+    DeXorEncoderF64, FixedBufDecodeStateF64, FixedBufStreamStateF64, SeriesError, SliceBitReader,
+    SliceBitWriter, SspArchive, SspHeader, ValueType, DEFAULT_BLOCK_SAMPLES, SSP1_HEADER_LEN,
+};
+
+/// Deterministic xorshift64* PRNG (no external deps).
+struct Rng64(u64);
+
+impl Rng64 {
+    fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn next_i64_range(&mut self, lo: i64, hi: i64) -> i64 {
+        let span = (hi - lo + 1) as u64;
+        lo + (self.next_u64() % span) as i64
+    }
+}
+
+#[test]
+fn crc32c_known_vector() {
+    // RFC 3720 / Castagnoli check value for ASCII "123456789".
+    assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+    assert_eq!(crc32c(b""), 0x0000_0000);
+}
+
+#[test]
+fn zigzag_i64_bijection_boundaries() {
+    let cases = [
+        0i64,
+        1,
+        -1,
+        2,
+        -2,
+        63,
+        -64,
+        2047,
+        -2048,
+        i32::MIN as i64,
+        i32::MAX as i64,
+        i64::MIN,
+        i64::MIN + 1,
+        i64::MAX - 1,
+        i64::MAX,
+    ];
+    for x in cases {
+        assert_eq!(zigzag_decode_i64(zigzag_encode_i64(x)), x);
+    }
+}
+
+#[test]
+fn bit_io_roundtrip_all_widths() {
+    let mut buf = [0u8; 4096];
+    let mut w = SliceBitWriter::new(&mut buf);
+    let mut rng = Rng64::new(0xDEAD_BEEF_CAFE_BABEu64);
+    let mut items = Vec::new();
+    for width in 0u8..=64 {
+        let raw = rng.next_u64();
+        let masked = if width == 0 {
+            0
+        } else if width == 64 {
+            raw
+        } else {
+            raw & ((1u64 << width) - 1)
+        };
+        w.write_bits(masked, width).unwrap();
+        items.push((width, masked));
+    }
+    let total_bits = w.bits_written();
+    let written = w.finish().unwrap();
+
+    let mut r = SliceBitReader::with_bit_len(&buf[..written], total_bits).unwrap();
+    for (width, expected) in items {
+        let got = r.read_bits(width).unwrap();
+        assert_eq!(got, expected, "width={width}");
+    }
+    assert_eq!(r.bits_remaining(), 0);
+    assert_eq!(r.read_bit(), Err(SeriesError::UnexpectedEof));
+}
+
+#[test]
+fn sram_size_guarantees() {
+    assert!(core::mem::size_of::<DeXorEncoderF64>() <= 128);
+    assert!(core::mem::size_of::<DeXorDecoderF64>() <= 128);
+    assert!(core::mem::size_of::<DeXorEncoderF32>() <= 128);
+    assert!(core::mem::size_of::<DeXorDecoderF32>() <= 128);
+    assert!(core::mem::size_of::<FixedBufStreamStateF64>() <= 128);
+    assert!(core::mem::size_of::<FixedBufDecodeStateF64>() <= 128);
+}
+
+#[test]
+fn streaming_empty_single_and_two_samples_f64_and_f32() {
+    for count in [0usize, 1, 2, 3, 17] {
+        // F64
+        let mut buf = [0u8; 1024];
+        let mut enc = DeXorEncoderF64::new();
+        let mut w = SliceBitWriter::new(&mut buf);
+        let mut expected = Vec::new();
+        for i in 0..count {
+            let ts = 1_700_000_000_000i64 + (i as i64) * 10_000;
+            let val = 21.35 + (i as f64) * 0.01;
+            enc.push(ts, val, &mut w).unwrap();
+            expected.push((ts, val));
+        }
+        enc.finish(&mut w).unwrap();
+        assert_eq!(enc.push(0, 0.0, &mut w), Err(SeriesError::AlreadyFinished));
+        let nbytes = w.bytes_written();
+
+        let mut dec = DeXorDecoderF64::new();
+        let mut r = SliceBitReader::new(&buf[..nbytes]);
+        let mut got = Vec::new();
+        while let Some(pair) = dec.next(&mut r).unwrap() {
+            got.push(pair);
+        }
+        assert_eq!(got.len(), expected.len());
+        for (a, b) in got.iter().zip(expected.iter()) {
+            assert_eq!(a.0, b.0);
+            assert_eq!(a.1.to_bits(), b.1.to_bits());
+        }
+
+        // F32
+        let mut buf32 = [0u8; 1024];
+        let mut enc32 = DeXorEncoderF32::new();
+        let mut w32 = SliceBitWriter::new(&mut buf32);
+        let mut exp32 = Vec::new();
+        for i in 0..count {
+            let ts = 1_700_000_000_000i64 + (i as i64) * 10_000;
+            let val = (21.35 + (i as f64) * 0.01) as f32;
+            enc32.push(ts, val, &mut w32).unwrap();
+            exp32.push((ts, val));
+        }
+        enc32.finish(&mut w32).unwrap();
+        let n32 = w32.bytes_written();
+        let mut dec32 = DeXorDecoderF32::new();
+        let mut r32 = SliceBitReader::new(&buf32[..n32]);
+        let mut got32 = Vec::new();
+        while let Some(pair) = dec32.next(&mut r32).unwrap() {
+            got32.push(pair);
+        }
+        assert_eq!(got32.len(), exp32.len());
+        for (a, b) in got32.iter().zip(exp32.iter()) {
+            assert_eq!(a.0, b.0);
+            assert_eq!(a.1.to_bits(), b.1.to_bits());
+        }
+    }
+}
+
+#[test]
+fn fixed_buf_ffi_stream_helper_roundtrip() {
+    let mut buf = [0u8; 4096];
+    let mut enc = FixedBufStreamStateF64::new();
+    let mut expected = Vec::new();
+    for i in 0..250 {
+        let ts = 1_735_000_000_000i64 + (i as i64) * 60_000;
+        let val = ((2000 + (i % 40) - 20) as f64) / 100.0;
+        enc.push(ts, val, &mut buf).unwrap();
+        expected.push((ts, val));
+    }
+    let bytes_written = enc.finish(&mut buf).unwrap();
+    assert_eq!(enc.sample_count(), 250);
+    assert!(bytes_written < 250 * 4); // well compressed
+
+    let mut dec = FixedBufDecodeStateF64::new();
+    let mut got = Vec::new();
+    while let Some(pair) = dec.next(&buf[..bytes_written]).unwrap() {
+        got.push(pair);
+    }
+    assert_eq!(got.len(), expected.len());
+    for (a, b) in got.iter().zip(expected.iter()) {
+        assert_eq!(a.0, b.0);
+        assert_eq!(a.1.to_bits(), b.1.to_bits());
+    }
+}
+
+#[test]
+fn fixed_buf_decoder_aligned_64bit_and_shorter_slice_safety() {
+    // Regression test for 64-bit aligned reads (raw exception values landing on 64-bit
+    // bit-accumulator boundaries) and subsequent shorter-slice calls without underflow panic.
+    let mut rng = Rng64::new(0xCAFE_F00D_1234_5678u64);
+    let mut buf = [0u8; 4096];
+    let mut enc = FixedBufStreamStateF64::new();
+    let mut expected = Vec::new();
+    let mut ts = 1_700_000_000_000i64;
+    for i in 0..128 {
+        // Alternate exact cadence, huge jumps, and random raw bit patterns (triggers raw 64-bit
+        // exception reads across every bit alignment mod 64, including alignment 0).
+        ts = if i % 7 == 0 {
+            ts.wrapping_add(rng.next_u64() as i64)
+        } else {
+            ts.wrapping_add(60_000)
+        };
+        let val = f64::from_bits(rng.next_u64());
+        enc.push(ts, val, &mut buf).unwrap();
+        expected.push((ts, val));
+    }
+    let bytes_written = enc.finish(&mut buf).unwrap();
+
+    let mut dec = FixedBufDecodeStateF64::new();
+    for (idx, &(exp_t, exp_v)) in expected.iter().enumerate() {
+        let (got_t, got_v) = dec
+            .next(&buf[..bytes_written])
+            .unwrap()
+            .expect("expected sample");
+        assert_eq!(got_t, exp_t, "ts mismatch at {idx}");
+        assert_eq!(got_v.to_bits(), exp_v.to_bits(), "val mismatch at {idx}");
+    }
+    assert_eq!(dec.next(&buf[..bytes_written]).unwrap(), None);
+
+    // Passing a shorter slice on a subsequent next() call must return UnexpectedEof, never panic.
+    let mut dec_short = FixedBufDecodeStateF64::new();
+    let first = dec_short.next(&buf[..bytes_written]).unwrap();
+    assert!(first.is_some());
+    assert_eq!(dec_short.next(&buf[..4]), Err(SeriesError::UnexpectedEof));
+    assert_eq!(dec_short.next(&[]), Err(SeriesError::UnexpectedEof));
+}
+
+#[test]
+fn pathological_ieee754_f64_bit_exact() {
+    let mut rng = Rng64::new(0x1234_5678_9ABC_DEF0u64);
+    let mut values: Vec<f64> = vec![
+        0.0,
+        -0.0,
+        -0.0,
+        0.0,
+        f64::MIN_POSITIVE,
+        -f64::MIN_POSITIVE,
+        f64::from_bits(1),                     // smallest positive subnormal
+        f64::from_bits(0x8000_0000_0000_0001), // smallest negative subnormal
+        f64::from_bits(0x000F_FFFF_FFFF_FFFF), // largest positive subnormal
+        f64::MAX,
+        f64::MIN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NAN,
+        f64::from_bits(0x7FF8_0000_0000_0001), // canonical-ish quiet NaN w/ payload
+        f64::from_bits(0xFFF8_1234_5678_9ABC), // negative quiet NaN w/ payload
+        f64::from_bits(0x7FF0_0000_0000_0001), // signaling NaN w/ payload
+        f64::from_bits(0x7FF0_0000_0000_0001), // repeated signaling NaN
+        0.29,
+        0.295,
+        0.285,
+        -0.29,
+        19.0000005,
+        f64::from_bits(19.0000005_f64.to_bits() - 1),
+        1e-20,
+        1e-21,
+        1e11,
+        1e12,
+        1e300,
+        -1e-300,
+        21.40,
+        21.43,
+        21.47,
+        21.49,
+        21.50,
+        21.51,
+        -21.51,
+        -21.50,
+        0.0,
+        -0.0,
+    ];
+    // Add 10,000 random raw u64 bit patterns (covers random normals, subnormals, NaN payloads).
+    for _ in 0..10_000 {
+        values.push(f64::from_bits(rng.next_u64()));
+    }
+    let timestamps: Vec<i64> = (0..values.len())
+        .map(|i| 1_700_000_000_000i64 + (i as i64) * 1000)
+        .collect();
+
+    // Test via SSP1 archive
+    let packed = pack_f64(&timestamps, &[&values], 256).unwrap();
+    let archive = SspArchive::open(&packed).unwrap();
+    archive.verify().unwrap();
+    let decoded = archive.decode_all_f64().unwrap();
+    assert_eq!(decoded.timestamps, timestamps);
+    assert_eq!(decoded.channels.len(), 1);
+    assert_eq!(decoded.channels[0].len(), values.len());
+    for (idx, (&exp, &got)) in values.iter().zip(decoded.channels[0].iter()).enumerate() {
+        assert_eq!(
+            got.to_bits(),
+            exp.to_bits(),
+            "F64 bit mismatch at index {idx}: exp=0x{:016x} ({exp:?}), got=0x{:016x} ({got:?})",
+            exp.to_bits(),
+            got.to_bits()
+        );
+    }
+
+    // Also test via zero-alloc streaming encoder/decoder
+    let mut buf = vec![0u8; values.len() * 24 + 256];
+    let mut enc = DeXorEncoderF64::new();
+    let mut w = SliceBitWriter::new(&mut buf);
+    for (&t, &v) in timestamps.iter().zip(values.iter()) {
+        enc.push(t, v, &mut w).unwrap();
+    }
+    enc.finish(&mut w).unwrap();
+    let used = w.bytes_written();
+
+    let mut dec = DeXorDecoderF64::new();
+    let mut r = SliceBitReader::new(&buf[..used]);
+    for (idx, (&exp_t, &exp_v)) in timestamps.iter().zip(values.iter()).enumerate() {
+        let (got_t, got_v) = dec.next(&mut r).unwrap().expect("expected sample");
+        assert_eq!(got_t, exp_t, "ts mismatch at {idx}");
+        assert_eq!(got_v.to_bits(), exp_v.to_bits(), "stream bit mismatch at {idx}");
+    }
+    assert_eq!(dec.next(&mut r).unwrap(), None);
+}
+
+#[test]
+fn pathological_ieee754_f32_bit_exact() {
+    let mut rng = Rng64::new(0x0BAD_F00D_1337_4242u64);
+    let mut values: Vec<f32> = vec![
+        0.0,
+        -0.0,
+        -0.0,
+        f32::MIN_POSITIVE,
+        -f32::MIN_POSITIVE,
+        f32::from_bits(1),
+        f32::from_bits(0x8000_0001),
+        f32::from_bits(0x007F_FFFF),
+        f32::MAX,
+        f32::MIN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        f32::from_bits(0x7FC0_1234),
+        f32::from_bits(0xFFC0_5678),
+        f32::from_bits(0x7F80_0001),
+        21.43,
+        21.45,
+        21.50,
+        -0.29,
+        1e-12,
+        1e20,
+    ];
+    for _ in 0..5_000 {
+        values.push(f32::from_bits(rng.next_u64() as u32));
+    }
+    let timestamps: Vec<i64> = (0..values.len())
+        .map(|i| 1_700_000_000_000i64 + (i as i64) * 5_000)
+        .collect();
+
+    let packed = pack_f32(&timestamps, &[&values], 128).unwrap();
+    let archive = SspArchive::open(&packed).unwrap();
+    archive.verify().unwrap();
+    let decoded = archive.decode_all_f32().unwrap();
+    assert_eq!(decoded.timestamps, timestamps);
+    for (idx, (&exp, &got)) in values.iter().zip(decoded.channels[0].iter()).enumerate() {
+        assert_eq!(got.to_bits(), exp.to_bits(), "F32 bit mismatch at {idx}");
+    }
+}
+
+#[test]
+fn timestamp_edge_cases_outages_negative_and_i64_bounds() {
+    let mut ts = Vec::new();
+    let mut t = 1_700_000_000_000i64;
+    // Constant 10s cadence
+    for _ in 0..50 {
+        ts.push(t);
+        t += 10_000;
+    }
+    // Jittered +-50 ms cadence
+    let mut rng = Rng64::new(42);
+    for _ in 0..100 {
+        let jitter = rng.next_i64_range(-50, 50);
+        t += 10_000 + jitter;
+        ts.push(t);
+    }
+    // 72-hour outage jump (259,200,000 ms)
+    t += 72 * 3600 * 1000;
+    ts.push(t);
+    t += 10_000;
+    ts.push(t);
+    // Out-of-order / negative deltas
+    t -= 500_000;
+    ts.push(t);
+    t -= 10_000;
+    ts.push(t);
+    t += 1_000_000;
+    ts.push(t);
+    // Extreme i64 boundary jumps (tests wrapping arithmetic without overflow)
+    ts.push(i64::MIN);
+    ts.push(i64::MAX);
+    ts.push(i64::MIN);
+    ts.push(0);
+    ts.push(i64::MAX);
+    ts.push(i64::MAX - 1);
+    ts.push(i64::MIN + 1);
+
+    let vals: Vec<f64> = (0..ts.len()).map(|i| 20.0 + (i as f64) * 0.01).collect();
+
+    let packed = pack_f64(&ts, &[&vals], 64).unwrap();
+    let archive = SspArchive::open(&packed).unwrap();
+    assert!(!archive.is_monotonic());
+    archive.verify().unwrap();
+    let dec = archive.decode_all_f64().unwrap();
+    assert_eq!(dec.timestamps, ts);
+    for (a, b) in dec.channels[0].iter().zip(vals.iter()) {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+
+    // Verify range query on non-monotonic archive still matches exact filtering.
+    let q_lo = 1_700_000_500_000i64;
+    let q_hi = 1_700_001_200_000i64;
+    let range = archive.decode_range_f64(q_lo, q_hi).unwrap();
+    let expected_indices: Vec<usize> = ts
+        .iter()
+        .enumerate()
+        .filter(|(_, &x)| x >= q_lo && x <= q_hi)
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(range.timestamps.len(), expected_indices.len());
+    for (k, &orig_idx) in expected_indices.iter().enumerate() {
+        assert_eq!(range.timestamps[k], ts[orig_idx]);
+        assert_eq!(range.channels[0][k].to_bits(), vals[orig_idx].to_bits());
+    }
+}
+
+#[test]
+fn sensor_stream_100k_bit_exact_and_compression_gate() {
+    // 100,000 samples (4 channels: temperature °C, humidity %, pH, conductivity mS/cm)
+    // with realistic decimal readings, constant plateaus, and step spikes.
+    let n = 100_000usize;
+    let mut rng = Rng64::new(0x5EED_2026_0001u64);
+    let mut timestamps = Vec::with_capacity(n);
+    let mut ch_temp = Vec::with_capacity(n);
+    let mut ch_rh = Vec::with_capacity(n);
+    let mut ch_ph = Vec::with_capacity(n);
+    let mut ch_ec = Vec::with_capacity(n);
+
+    let mut t = 1_735_689_600_000i64; // 2025-01-01T00:00:00Z
+    let mut temp_i = 2145i64; // 0.01 °C
+    let mut rh_i = 620i64; // 0.1 %
+    let mut ph_i = 6850i64; // 0.001 pH
+    let mut ec_i = 142i64; // 0.01 mS/cm
+
+    for i in 0..n {
+        // Jittered 60s cadence (+-20 ms on ~6% of ticks, exact cadence on ~94%).
+        let jitter = if rng.next_u64().is_multiple_of(16) {
+            rng.next_i64_range(-20, 20)
+        } else {
+            0
+        };
+        if i > 0 {
+            t += 60_000 + jitter;
+        }
+        timestamps.push(t);
+
+        // Occasional plateaus and step spikes.
+        if i % 500 == 250 {
+            temp_i += 180; // +1.80 °C step spike
+            rh_i -= 45; // -4.5 % step drop
+        } else if i % 20 < 5 {
+            // constant plateau
+        } else {
+            temp_i = (temp_i + rng.next_i64_range(-3, 3)).clamp(500, 4500);
+            rh_i = (rh_i + rng.next_i64_range(-2, 2)).clamp(200, 990);
+            ph_i = (ph_i + rng.next_i64_range(-5, 5)).clamp(4500, 8500);
+            ec_i = (ec_i + rng.next_i64_range(-2, 2)).clamp(10, 500);
+        }
+
+        ch_temp.push((temp_i as f64) / 100.0);
+        ch_rh.push((rh_i as f64) / 10.0);
+        ch_ph.push((ph_i as f64) / 1000.0);
+        ch_ec.push((ec_i as f64) / 100.0);
+    }
+
+    let packed = pack_f64(
+        &timestamps,
+        &[&ch_temp, &ch_rh, &ch_ph, &ch_ec],
+        DEFAULT_BLOCK_SAMPLES,
+    )
+    .unwrap();
+    let archive = SspArchive::open(&packed).unwrap();
+    assert!(archive.is_monotonic());
+    assert_eq!(archive.header().channel_count, 4);
+    assert_eq!(archive.header().total_samples, n as u64);
+
+    let stats = archive.bit_stats().unwrap();
+    let bits_per_val = (stats.value_bits as f64) / ((n * 4) as f64);
+    let bits_per_ts = (stats.timestamp_bits as f64) / (n as f64);
+    assert!(
+        bits_per_val <= 19.0,
+        "expected <= 19.0 bits/value, got {bits_per_val:.3}"
+    );
+    assert!(
+        bits_per_ts <= 2.5,
+        "expected <= 2.5 bits/timestamp, got {bits_per_ts:.3}"
+    );
+
+    // Bit-exact decode check across all 100k x 4 values.
+    let decoded = archive.decode_all_f64().unwrap();
+    assert_eq!(decoded.timestamps, timestamps);
+    let orig = [&ch_temp, &ch_rh, &ch_ph, &ch_ec];
+    for c in 0..4 {
+        assert_eq!(decoded.channels[c].len(), n);
+        for i in 0..n {
+            assert_eq!(
+                decoded.channels[c][i].to_bits(),
+                orig[c][i].to_bits(),
+                "channel {c} sample {i} mismatch"
+            );
+        }
+    }
+}
+
+#[test]
+fn seekable_range_equivalence_and_minmax_bins() {
+    let n = 5_000usize;
+    let timestamps: Vec<i64> = (0..n).map(|i| 1_700_000_000_000i64 + (i as i64) * 1000).collect();
+    let ch0: Vec<f64> = (0..n).map(|i| ((i % 200) as f64) * 0.25 - 10.0).collect();
+    let ch1: Vec<f64> = (0..n).map(|i| 100.0 + ((i % 50) as f64) * 0.1).collect();
+
+    // Use small block_samples=128 to exercise many block boundaries.
+    let mut writer = BlockWriter::new_f64(2, 128).unwrap();
+    for i in 0..n {
+        writer.push_f64(timestamps[i], &[ch0[i], ch1[i]]).unwrap();
+    }
+    let packed = writer.finish().unwrap();
+    let archive = SspArchive::open(&packed).unwrap();
+    let full = archive.decode_all_f64().unwrap();
+
+    let queries = [
+        // Empty ranges (before start, after end, inverted)
+        (0, timestamps[0] - 1),
+        (timestamps[n - 1] + 1, timestamps[n - 1] + 10_000),
+        (timestamps[500], timestamps[400]),
+        // Single-sample queries (at start, block boundary, middle, end)
+        (timestamps[0], timestamps[0]),
+        (timestamps[127], timestamps[127]),
+        (timestamps[128], timestamps[128]),
+        (timestamps[n - 1], timestamps[n - 1]),
+        // Cross-block ranges
+        (timestamps[120], timestamps[135]),
+        (timestamps[128], timestamps[383]),
+        (timestamps[200], timestamps[4123]),
+        // Full range
+        (i64::MIN, i64::MAX),
+    ];
+
+    for (t0, t1) in queries {
+        let got = archive.decode_range_f64(t0, t1).unwrap();
+        let expected_idx: Vec<usize> = full
+            .timestamps
+            .iter()
+            .enumerate()
+            .filter(|(_, &t)| t >= t0 && t <= t1)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(got.timestamps.len(), expected_idx.len(), "range ({t0}, {t1})");
+        for (k, &idx) in expected_idx.iter().enumerate() {
+            assert_eq!(got.timestamps[k], full.timestamps[idx]);
+            assert_eq!(got.channels[0][k].to_bits(), full.channels[0][idx].to_bits());
+            assert_eq!(got.channels[1][k].to_bits(), full.channels[1][idx].to_bits());
+        }
+
+        // Single-channel range decode must also match exactly.
+        let (ts_ch1, vals_ch1) = archive.decode_range_channel_f64(t0, t1, 1).unwrap();
+        assert_eq!(ts_ch1, got.timestamps);
+        for (a, b) in vals_ch1.iter().zip(got.channels[1].iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        // Min/max bins check: global min/max across bins must equal exact min/max of range.
+        let bins = archive.decode_minmax_bins(t0, t1, 0, 16).unwrap();
+        assert!(bins.len() <= 16);
+        let flat = flatten_minmax_bins(&bins);
+        assert_eq!(flat.len(), bins.len() * 4);
+        if expected_idx.is_empty() {
+            assert!(bins.is_empty());
+        } else {
+            let total_binned: u64 = bins.iter().map(|b| b.sample_count).sum();
+            assert_eq!(total_binned, expected_idx.len() as u64);
+            let exp_min = got.channels[0]
+                .iter()
+                .copied()
+                .fold(f64::INFINITY, f64::min);
+            let exp_max = got.channels[0]
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max);
+            let bin_min = bins.iter().map(|b| b.v_min).fold(f64::INFINITY, f64::min);
+            let bin_max = bins
+                .iter()
+                .map(|b| b.v_max)
+                .fold(f64::NEG_INFINITY, f64::max);
+            assert_eq!(bin_min.to_bits(), exp_min.to_bits());
+            assert_eq!(bin_max.to_bits(), exp_max.to_bits());
+        }
+    }
+}
+
+#[test]
+fn empty_archive_roundtrip() {
+    let packed = pack_f64(&[], &[&[]], DEFAULT_BLOCK_SAMPLES).unwrap();
+    assert_eq!(packed.len(), SSP1_HEADER_LEN);
+    let archive = SspArchive::open(&packed).unwrap();
+    assert_eq!(archive.header().block_count, 0);
+    assert_eq!(archive.header().total_samples, 0);
+    archive.verify().unwrap();
+    let dec = archive.decode_all_f64().unwrap();
+    assert!(dec.timestamps.is_empty());
+    assert_eq!(dec.channels.len(), 1);
+    assert!(dec.channels[0].is_empty());
+}
+
+#[test]
+fn adversarial_corrupted_archives_return_err_without_panic() {
+    let ts: Vec<i64> = (0..300).map(|i| 1_700_000_000_000i64 + i * 1000).collect();
+    let vals: Vec<f64> = (0..300).map(|i| 20.0 + (i as f64) * 0.01).collect();
+    let valid = pack_f64(&ts, &[&vals], 128).unwrap();
+
+    // 1. Bad magic
+    let mut bad_magic = valid.clone();
+    bad_magic[0] = b'X';
+    assert_eq!(SspArchive::open(&bad_magic).unwrap_err(), SeriesError::InvalidMagic);
+
+    // 2. Corrupted header CRC
+    let mut bad_hdr_crc = valid.clone();
+    bad_hdr_crc[36] ^= 0xFF;
+    assert!(matches!(
+        SspArchive::open(&bad_hdr_crc),
+        Err(SeriesError::CrcMismatch { .. })
+    ));
+
+    // 3. Corrupted block payload byte -> detected by block CRC32C
+    let mut bad_block = valid.clone();
+    bad_block[SSP1_HEADER_LEN + 5] ^= 0x01;
+    let arch = SspArchive::open(&bad_block).unwrap();
+    assert!(matches!(
+        arch.verify(),
+        Err(SeriesError::CrcMismatch { .. })
+    ));
+    assert!(matches!(
+        arch.decode_all_f64(),
+        Err(SeriesError::CrcMismatch { .. })
+    ));
+
+    // 4. Truncated archive at every cut point
+    for cut in [0, 1, 10, 39, 40, 50, valid.len() - 1] {
+        assert!(
+            SspArchive::open(&valid[..cut]).is_err(),
+            "truncation at {cut} should fail"
+        );
+    }
+
+    // 5. Overflowed block_count / index_offset header (with valid recomputed header CRC!)
+    let bad_hdr = SspHeader {
+        version: 1,
+        value_type: ValueType::F64,
+        flags: sub_seriespack_core::FLAG_HAS_FOOTER_INDEX,
+        channel_count: 1,
+        block_count: u32::MAX,
+        total_samples: u64::MAX,
+        index_offset: SSP1_HEADER_LEN as u64,
+        index_byte_len: 0,
+        header_crc32: 0,
+    };
+    let encoded_bad = bad_hdr.encode();
+    assert!(SspArchive::open(&encoded_bad).is_err());
+
+    // 6. Non-monotonic / overlapping block offsets in directory
+    let mut bad_offsets = valid.clone();
+    let idx_off = SspHeader::decode(&bad_offsets).unwrap().index_offset as usize;
+    let entry_len = SspHeader::directory_entry_len(1).unwrap() as usize;
+    // Set block 1's byte_offset to 40 (same as block 0 -> overlapping/non-monotonic).
+    bad_offsets[idx_off + entry_len + 16..idx_off + entry_len + 24]
+        .copy_from_slice(&40u64.to_le_bytes());
+    assert!(matches!(
+        SspArchive::open(&bad_offsets),
+        Err(SeriesError::CorruptedStream(_))
+    ));
+
+    // 7. Truncated streaming bitstream -> clean UnexpectedEof
+    let mut sbuf = [0u8; 256];
+    let mut enc = DeXorEncoderF64::new();
+    let mut w = SliceBitWriter::new(&mut sbuf);
+    for i in 0..20 {
+        enc.push(1000 + i * 1000, 12.34 + (i as f64) * 0.01, &mut w)
+            .unwrap();
+    }
+    enc.finish(&mut w).unwrap();
+    let slen = w.bytes_written();
+    for cut in 0..slen {
+        let mut dec = DeXorDecoderF64::new();
+        let mut r = SliceBitReader::new(&sbuf[..cut]);
+        let mut saw_err = false;
+        while let Ok(Some(_)) = dec.next(&mut r) {}
+        if dec.sample_count() < 20 {
+            // Re-run and assert it actually returned Err (not premature Ok(None)).
+            let mut dec2 = DeXorDecoderF64::new();
+            let mut r2 = SliceBitReader::new(&sbuf[..cut]);
+            loop {
+                match dec2.next(&mut r2) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(_) => {
+                        saw_err = true;
+                        break;
+                    }
+                }
+            }
+            assert!(saw_err, "truncated stream at {cut}/{slen} did not error");
+        }
+    }
+
+    // 8. BufferTooSmall in SliceBitWriter
+    let mut tiny = [0u8; 4];
+    let mut enc2 = DeXorEncoderF64::new();
+    let mut w2 = SliceBitWriter::new(&mut tiny);
+    assert_eq!(enc2.push(1000, 21.5, &mut w2), Err(SeriesError::BufferTooSmall));
+
+    // 9. Invalid BlockWriter args
+    assert_eq!(
+        BlockWriter::new_f64(0, 1024).unwrap_err(),
+        SeriesError::InvalidChannelCount
+    );
+    assert_eq!(
+        BlockWriter::new_f64(1, 32).unwrap_err(),
+        SeriesError::InvalidBlockSamples
+    );
+    assert_eq!(
+        BlockWriter::new_f64(1, 100_000).unwrap_err(),
+        SeriesError::InvalidBlockSamples
+    );
+}

@@ -1,0 +1,161 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: subseriespack-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: linux-amd64
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check core (no_std, zero-alloc)
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo check --locked --no-default-features -p sub-seriespack-core
+
+      - name: Check core (all features)
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo check --locked --all-features -p sub-seriespack-core
+
+      - name: Check bare-metal zero-alloc & wasm32 targets
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          installed="$(rustup target list --installed 2>/dev/null || true)"
+          has_target() {
+            [[ $'\n'"${installed}"$'\n' == *$'\n'"$1"$'\n'* ]]
+          }
+
+          checked_bare_metal=0
+          for t in x86_64-unknown-none thumbv7em-none-eabihf riscv32imc-unknown-none-elf; do
+            if has_target "${t}"; then
+              cargo check --locked --no-default-features -p sub-seriespack-core --target "${t}"
+              checked_bare_metal=1
+            fi
+          done
+          if [[ "${checked_bare_metal}" -eq 0 ]]; then
+            rustup target add x86_64-unknown-none
+            cargo check --locked --no-default-features -p sub-seriespack-core --target x86_64-unknown-none
+          fi
+
+          if ! has_target wasm32-unknown-unknown; then
+            rustup target add wasm32-unknown-unknown
+          fi
+          cargo check --locked --no-default-features -p sub-seriespack-core --target wasm32-unknown-unknown
+          cargo check --locked -p sub-seriespack-wasm --target wasm32-unknown-unknown
+          cargo clippy --locked -p sub-seriespack-wasm --target wasm32-unknown-unknown -- -D warnings
+
+      - name: Clippy (workspace, all targets, all features)
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+      - name: Test (workspace, all features)
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo test --locked --workspace --all-features --no-fail-fast
+
+      - name: Release build, CLI smoke & Section 5.2 benchmark gates
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo build --locked --release -p sub-seriespack-cli --bin sub-seriespack -p sub-seriespack-ffi
+          target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+          bin_dir="${target_dir}/release"
+          work="${RUNNER_TEMP:-/tmp}/subseriespack-ci-cli"
+          rm -rf "${work}"
+          mkdir -p "${work}"
+
+          python3 - "${work}/sample.csv" <<'PY'
+          import sys
+          with open(sys.argv[1], "w", encoding="utf-8") as f:
+              f.write("timestamp_ms,temp_c,rh_pct\n")
+              t0 = 1700000000000
+              for i in range(256):
+                  ts = t0 + i * 60000
+                  temp = 20.00 + (i % 50) * 0.05
+                  rh = 52.0 + (i % 30) * 0.1
+                  f.write(f"{ts},{temp:.2f},{rh:.1f}\n")
+          PY
+
+          "${bin_dir}/sub-seriespack" pack "${work}/sample.csv" "${work}/sample.ssp" --block-samples 64
+          "${bin_dir}/sub-seriespack" info "${work}/sample.ssp" --blocks
+          "${bin_dir}/sub-seriespack" query "${work}/sample.ssp" 1700003000000 1700009000000 --channel 0 -o "${work}/query.csv"
+          "${bin_dir}/sub-seriespack" query "${work}/sample.ssp" 1700000000000 1700015300000 --channel 0 --minmax-bins 4 -o "${work}/bins.csv"
+          "${bin_dir}/sub-seriespack" unpack "${work}/sample.ssp" "${work}/roundtrip.csv"
+          "${bin_dir}/sub-seriespack" verify "${work}/sample.ssp"
+          "${bin_dir}/sub-seriespack" verify "${work}/sample.csv" --block-samples 64
+          "${bin_dir}/sub-seriespack" measure --check-gates
+          rm -rf "${work}"
+
+      - name: C99 FFI smoke test
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+          bin_dir="${target_dir}/release"
+          ver="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' Cargo.toml)"
+          major="${ver%%.*}"
+          soname="$(readelf -d "${bin_dir}/libsub_seriespack.so" | awk '/\(SONAME\)/ { gsub(/^\[|\]$/, "", $NF); print $NF; exit }')"
+          if [[ "${soname}" != "libsub_seriespack.so.${major}" ]]; then
+            echo "error: SONAME mismatch: got '${soname}', expected 'libsub_seriespack.so.${major}'" >&2
+            exit 1
+          fi
+
+          work="${RUNNER_TEMP:-/tmp}/subseriespack-ci-ffi"
+          rm -rf "${work}"
+          mkdir -p "${work}/lib"
+          cp "${bin_dir}/libsub_seriespack.so" "${work}/lib/libsub_seriespack.so.${ver}"
+          ln -s "libsub_seriespack.so.${ver}" "${work}/lib/libsub_seriespack.so.${major}"
+          ln -s "libsub_seriespack.so.${major}" "${work}/lib/libsub_seriespack.so"
+
+          cc -std=c99 -Wall -Wextra -Werror -pedantic \
+            packaging/smoke_c_ffi.c \
+            -Icrates/sub-seriespack-ffi/include \
+            -L"${work}/lib" -Wl,-rpath,"${work}/lib" -lsub_seriespack -lm \
+            -o "${work}/smoke_c_ffi"
+          "${work}/smoke_c_ffi"
+          rm -rf "${work}"
+
+      - name: Debian packaging verification
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+          bin_dir="${target_dir}/release"
+          ver="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' Cargo.toml)"
+          arch="$(dpkg-architecture -qDEB_HOST_ARCH 2>/dev/null || dpkg --print-architecture)"
+          work="${RUNNER_TEMP:-/tmp}/subseriespack-ci-debs"
+          rm -rf "${work}"
+          mkdir -p "${work}"
+
+          packaging/build-debs.sh \
+            --out-dir "${work}" \
+            --bin-dir "${bin_dir}" \
+            --version "${ver}" \
+            --arch "${arch}"
+
+          for pkg in \
+            "sub-seriespack_${ver}-1_${arch}.deb" \
+            "libsubseriespack0_${ver}-1_${arch}.deb" \
+            "libsubseriespack-dev_${ver}-1_${arch}.deb"; do
+            test -f "${work}/${pkg}"
+            dpkg-deb -I "${work}/${pkg}"
+            dpkg-deb -c "${work}/${pkg}"
+          done
+          (cd "${work}" && sha256sum -c SHA256SUMS)
+          rm -rf "${work}"

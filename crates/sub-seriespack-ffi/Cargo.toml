@@ -1,0 +1,19 @@
+[package]
+name = "sub-seriespack-ffi"
+description = "C99 FFI (cdylib + staticlib + rlib) for SubSeriesPack streaming DeXOR time-series codec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["timeseries", "telemetry", "compression", "ffi", "c99"]
+categories = ["compression", "encoding", "api-bindings"]
+
+[lib]
+name = "sub_seriespack"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+sub-seriespack-core = { path = "../sub-seriespack-core" }

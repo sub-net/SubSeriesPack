@@ -1,0 +1,448 @@
+//! Zero-allocation MSB-first bit I/O traits and adapters.
+
+#[cfg(feature = "alloc")]
+use alloc::vec::Vec;
+
+use crate::error::SeriesError;
+
+/// Trait for writing packed MSB-first bit sequences without requiring heap allocation.
+pub trait BitWriter {
+    /// Writes the lowest `count` bits of `value` in MSB-first order (`0 <= count <= 64`).
+    fn write_bits(&mut self, value: u64, count: u8) -> Result<(), SeriesError>;
+
+    /// Writes a single bit.
+    #[inline(always)]
+    fn write_bit(&mut self, bit: bool) -> Result<(), SeriesError> {
+        self.write_bits(bit as u64, 1)
+    }
+
+    /// Pads any partial trailing byte with zero bits and flushes buffered bytes to the sink.
+    fn flush(&mut self) -> Result<(), SeriesError>;
+
+    /// Total number of payload bits written so far (excluding trailing flush padding).
+    fn bits_written(&self) -> u64;
+}
+
+/// Trait for reading packed MSB-first bit sequences without requiring heap allocation.
+pub trait BitReader {
+    /// Reads `count` bits in MSB-first order into the lowest `count` bits of the returned `u64`
+    /// (`0 <= count <= 64`).
+    fn read_bits(&mut self, count: u8) -> Result<u64, SeriesError>;
+
+    /// Reads a single bit.
+    #[inline(always)]
+    fn read_bit(&mut self) -> Result<bool, SeriesError> {
+        Ok(self.read_bits(1)? != 0)
+    }
+
+    /// Number of payload bits read so far.
+    fn bits_read(&self) -> u64;
+
+    /// Number of remaining unread bits available in this reader.
+    fn bits_remaining(&self) -> u64;
+}
+
+/// Zero-allocation bit writer targeting a caller-provided mutable byte slice.
+pub struct SliceBitWriter<'a> {
+    buf: &'a mut [u8],
+    pos: usize,
+    acc: u64,
+    acc_bits: u8,
+    total_bits: u64,
+}
+
+impl<'a> SliceBitWriter<'a> {
+    /// Creates a new `SliceBitWriter` over `buf`.
+    #[inline]
+    pub fn new(buf: &'a mut [u8]) -> Self {
+        Self {
+            buf,
+            pos: 0,
+            acc: 0,
+            acc_bits: 0,
+            total_bits: 0,
+        }
+    }
+
+    /// Number of complete bytes already committed to the underlying slice.
+    /// Call [`BitWriter::flush`] before reading this for the final encoded byte length.
+    #[inline]
+    pub const fn bytes_written(&self) -> usize {
+        self.pos
+    }
+
+    /// Returns the slice of bytes written so far (call [`BitWriter::flush`] first to include
+    /// any partial trailing byte).
+    #[inline]
+    pub fn as_written(&self) -> &[u8] {
+        &self.buf[..self.pos]
+    }
+
+    /// Flushes any partial byte and returns the total number of bytes written.
+    #[inline]
+    pub fn finish(mut self) -> Result<usize, SeriesError> {
+        self.flush()?;
+        Ok(self.pos)
+    }
+
+    #[inline(always)]
+    fn emit_u64_be(&mut self, word: u64) -> Result<(), SeriesError> {
+        let bytes = word.to_be_bytes();
+        let end = self.pos.checked_add(8).ok_or(SeriesError::BufferTooSmall)?;
+        if end > self.buf.len() {
+            return Err(SeriesError::BufferTooSmall);
+        }
+        self.buf[self.pos..end].copy_from_slice(&bytes);
+        self.pos = end;
+        Ok(())
+    }
+}
+
+impl BitWriter for SliceBitWriter<'_> {
+    #[inline]
+    fn write_bits(&mut self, value: u64, count: u8) -> Result<(), SeriesError> {
+        if count == 0 {
+            return Ok(());
+        }
+        if count > 64 {
+            return Err(SeriesError::CorruptedStream("bit count > 64"));
+        }
+        let masked = if count == 64 {
+            value
+        } else {
+            value & ((1u64 << count) - 1)
+        };
+        let total = self.acc_bits + count;
+        if total < 64 {
+            self.acc |= masked << (64 - total);
+            self.acc_bits = total;
+        } else {
+            let spill = total - 64;
+            let word = self.acc | (masked >> spill);
+            self.emit_u64_be(word)?;
+            if spill == 0 {
+                self.acc = 0;
+                self.acc_bits = 0;
+            } else {
+                self.acc = masked << (64 - spill);
+                self.acc_bits = spill;
+            }
+        }
+        self.total_bits = self
+            .total_bits
+            .checked_add(count as u64)
+            .ok_or(SeriesError::Overflow)?;
+        Ok(())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> Result<(), SeriesError> {
+        if self.acc_bits == 0 {
+            return Ok(());
+        }
+        let nbytes = (self.acc_bits as usize).div_ceil(8);
+        let end = self
+            .pos
+            .checked_add(nbytes)
+            .ok_or(SeriesError::BufferTooSmall)?;
+        if end > self.buf.len() {
+            return Err(SeriesError::BufferTooSmall);
+        }
+        let bytes = self.acc.to_be_bytes();
+        self.buf[self.pos..end].copy_from_slice(&bytes[..nbytes]);
+        self.pos = end;
+        self.acc = 0;
+        self.acc_bits = 0;
+        Ok(())
+    }
+
+    #[inline]
+    fn bits_written(&self) -> u64 {
+        self.total_bits
+    }
+}
+
+/// Zero-allocation bit reader over an immutable byte slice.
+pub struct SliceBitReader<'a> {
+    buf: &'a [u8],
+    byte_pos: usize,
+    acc: u64,
+    acc_bits: u8,
+    bits_read: u64,
+    total_bits: u64,
+}
+
+impl<'a> SliceBitReader<'a> {
+    /// Creates a new `SliceBitReader` covering all bits of `buf`.
+    #[inline]
+    pub fn new(buf: &'a [u8]) -> Self {
+        Self {
+            buf,
+            byte_pos: 0,
+            acc: 0,
+            acc_bits: 0,
+            bits_read: 0,
+            total_bits: (buf.len() as u64).saturating_mul(8),
+        }
+    }
+
+    /// Creates a new `SliceBitReader` bounded to `bit_len` valid bits within `buf`.
+    #[inline]
+    pub fn with_bit_len(buf: &'a [u8], bit_len: u64) -> Result<Self, SeriesError> {
+        let max_bits = (buf.len() as u64)
+            .checked_mul(8)
+            .ok_or(SeriesError::Overflow)?;
+        if bit_len > max_bits {
+            return Err(SeriesError::UnexpectedEof);
+        }
+        Ok(Self {
+            buf,
+            byte_pos: 0,
+            acc: 0,
+            acc_bits: 0,
+            bits_read: 0,
+            total_bits: bit_len,
+        })
+    }
+
+    #[inline(always)]
+    fn refill(&mut self) {
+        if self.acc_bits == 0 && self.buf.len().saturating_sub(self.byte_pos) >= 8 {
+            let chunk: [u8; 8] = [
+                self.buf[self.byte_pos],
+                self.buf[self.byte_pos + 1],
+                self.buf[self.byte_pos + 2],
+                self.buf[self.byte_pos + 3],
+                self.buf[self.byte_pos + 4],
+                self.buf[self.byte_pos + 5],
+                self.buf[self.byte_pos + 6],
+                self.buf[self.byte_pos + 7],
+            ];
+            self.acc = u64::from_be_bytes(chunk);
+            self.acc_bits = 64;
+            self.byte_pos += 8;
+            return;
+        }
+        while self.acc_bits <= 56 && self.byte_pos < self.buf.len() {
+            let b = self.buf[self.byte_pos] as u64;
+            self.acc |= b << (56 - self.acc_bits);
+            self.acc_bits += 8;
+            self.byte_pos += 1;
+        }
+    }
+}
+
+impl BitReader for SliceBitReader<'_> {
+    #[inline]
+    fn read_bits(&mut self, count: u8) -> Result<u64, SeriesError> {
+        if count == 0 {
+            return Ok(0);
+        }
+        if count > 64 {
+            return Err(SeriesError::CorruptedStream("bit count > 64"));
+        }
+        let need = count as u64;
+        if need > self.total_bits - self.bits_read {
+            return Err(SeriesError::UnexpectedEof);
+        }
+        self.bits_read += need;
+
+        if self.acc_bits >= count {
+            let val = self.acc >> (64 - count);
+            if count == 64 {
+                self.acc = 0;
+                self.acc_bits = 0;
+            } else {
+                self.acc <<= count;
+                self.acc_bits -= count;
+            }
+            return Ok(val);
+        }
+
+        // Need more bits than currently buffered in `acc`.
+        if self.acc_bits == 0 {
+            self.refill();
+            if self.acc_bits >= count {
+                let val = self.acc >> (64 - count);
+                if count == 64 {
+                    self.acc = 0;
+                    self.acc_bits = 0;
+                } else {
+                    self.acc <<= count;
+                    self.acc_bits -= count;
+                }
+                return Ok(val);
+            }
+        }
+
+        // Consume what is in `acc`, refill, and consume the rest.
+        let first_bits = self.acc_bits;
+        let rem_bits = count - first_bits;
+        let high = if first_bits == 0 {
+            0
+        } else {
+            self.acc >> (64 - first_bits)
+        };
+        self.acc = 0;
+        self.acc_bits = 0;
+        self.refill();
+        if self.acc_bits < rem_bits {
+            return Err(SeriesError::UnexpectedEof);
+        }
+        let low = self.acc >> (64 - rem_bits);
+        if rem_bits == 64 {
+            self.acc = 0;
+            self.acc_bits = 0;
+        } else {
+            self.acc <<= rem_bits;
+            self.acc_bits -= rem_bits;
+        }
+        if first_bits == 0 {
+            Ok(low)
+        } else {
+            Ok((high << rem_bits) | low)
+        }
+    }
+
+    #[inline(always)]
+    fn read_bit(&mut self) -> Result<bool, SeriesError> {
+        if self.bits_read >= self.total_bits {
+            return Err(SeriesError::UnexpectedEof);
+        }
+        if self.acc_bits == 0 {
+            self.refill();
+            if self.acc_bits == 0 {
+                return Err(SeriesError::UnexpectedEof);
+            }
+        }
+        self.bits_read += 1;
+        let bit = (self.acc >> 63) != 0;
+        self.acc <<= 1;
+        self.acc_bits -= 1;
+        Ok(bit)
+    }
+
+    #[inline]
+    fn bits_read(&self) -> u64 {
+        self.bits_read
+    }
+
+    #[inline]
+    fn bits_remaining(&self) -> u64 {
+        self.total_bits - self.bits_read
+    }
+}
+
+/// Heap-backed MSB-first bit writer (available under the `alloc` feature).
+#[cfg(feature = "alloc")]
+#[derive(Debug, Default, Clone)]
+pub struct VecBitWriter {
+    buf: Vec<u8>,
+    acc: u64,
+    acc_bits: u8,
+    total_bits: u64,
+}
+
+#[cfg(feature = "alloc")]
+impl VecBitWriter {
+    /// Creates an empty `VecBitWriter`.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            acc: 0,
+            acc_bits: 0,
+            total_bits: 0,
+        }
+    }
+
+    /// Creates a `VecBitWriter` with preallocated byte capacity.
+    #[inline]
+    pub fn with_capacity(bytes: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(bytes),
+            acc: 0,
+            acc_bits: 0,
+            total_bits: 0,
+        }
+    }
+
+    /// Clears the writer while retaining allocated capacity.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.buf.clear();
+        self.acc = 0;
+        self.acc_bits = 0;
+        self.total_bits = 0;
+    }
+
+    /// Flushes and returns the encoded byte vector.
+    #[inline]
+    pub fn finish(mut self) -> Vec<u8> {
+        let _ = self.flush();
+        self.buf
+    }
+
+    /// Borrows the flushed byte buffer.
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl BitWriter for VecBitWriter {
+    #[inline]
+    fn write_bits(&mut self, value: u64, count: u8) -> Result<(), SeriesError> {
+        if count == 0 {
+            return Ok(());
+        }
+        if count > 64 {
+            return Err(SeriesError::CorruptedStream("bit count > 64"));
+        }
+        let masked = if count == 64 {
+            value
+        } else {
+            value & ((1u64 << count) - 1)
+        };
+        let total = self.acc_bits + count;
+        if total < 64 {
+            self.acc |= masked << (64 - total);
+            self.acc_bits = total;
+        } else {
+            let spill = total - 64;
+            let word = self.acc | (masked >> spill);
+            self.buf.extend_from_slice(&word.to_be_bytes());
+            if spill == 0 {
+                self.acc = 0;
+                self.acc_bits = 0;
+            } else {
+                self.acc = masked << (64 - spill);
+                self.acc_bits = spill;
+            }
+        }
+        self.total_bits = self
+            .total_bits
+            .checked_add(count as u64)
+            .ok_or(SeriesError::Overflow)?;
+        Ok(())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> Result<(), SeriesError> {
+        if self.acc_bits == 0 {
+            return Ok(());
+        }
+        let nbytes = (self.acc_bits as usize).div_ceil(8);
+        let bytes = self.acc.to_be_bytes();
+        self.buf.extend_from_slice(&bytes[..nbytes]);
+        self.acc = 0;
+        self.acc_bits = 0;
+        Ok(())
+    }
+
+    #[inline]
+    fn bits_written(&self) -> u64 {
+        self.total_bits
+    }
+}

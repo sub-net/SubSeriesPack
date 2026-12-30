@@ -1,28 +1,194 @@
 # SubSeriesPack
 
-**SubSeriesPack** is a pure-Rust `#![no_std]` + `alloc` streaming decimal-XOR (DeXOR) and seekable block codec for sensor telemetry and floating-point time-series data.
+**SubSeriesPack** (`SSP1`) is a `#![no_std]` pure-Rust lossless streaming time-series codec combining **DeXOR** decimal-space XOR floating-point compression (`arxiv:2601.00695`) with Gorilla-style delta-of-delta UTC millisecond timestamps and a seekable block directory.
 
 - **Canonical repository:** <https://git.exil.es/algo/SubSeriesPack>
 
-## Overview
+## Why DeXOR?
 
-Sensor telemetry streams typically carry fixed-precision decimal measurements encoded as IEEE-754 floats alongside near-periodic timestamps. SubSeriesPack delivers compact streaming compression with fast random access:
+Standard IEEE-754 binary XOR codecs (Gorilla, Chimp128) degrade on decimal sensor readings such as `21.4 °C`, `21.5 °C`, or `6.235 pH` because `0.1` has a repeating binary mantissa (`0.00011001100...₂`), destroying trailing-zero runs.
 
-- **Decimal-XOR (DeXOR) float compression** preserving lossless values while exploiting decimal scaling and shared leading/trailing bit prefixes.
-- **Delta-of-delta timestamp coding** for regular and jittered sampling intervals.
-- **Seekable block container format** allowing O(1) or binary-searched time-range reads without scanning an entire archive from the start.
-- **Pure-Rust `#![no_std]` + `alloc` core** suitable for microcontrollers, edge loggers, server ingestion, and browser analytics.
+SubSeriesPack implements **DeXOR** (*DeXOR: Enabling XOR in Decimal Space for Streaming Lossless Compression of Floating-point Data*, `arxiv:2601.00695`, 2026):
 
-## Target Crate Structure
+- **Global-aligned decimal coordinate system:** extracts the longest common decimal prefix between consecutive readings and encodes only the scaled integer suffix with fixed bit widths, eliminating binary-decimal mantissa tail noise in strictly `O(1)` per-stream state.
+- **100% bit-exact IEEE-754 lossless:** every decimal step is verified against exact `to_bits()` reconstruction; high-precision non-decimal values, subnormals, `-0.0`, `±Infinity`, and canonical/payload `NaN` bit patterns fall back to an exponential-subtraction / binary-XOR exception handler.
+- **Delta-of-delta timestamps:** `i64` UTC epoch milliseconds cost `1 bit/timestamp` on constant-cadence telemetry and `<= 2.5 bits/timestamp` on jittered schedules with outage gaps.
+- **Seekable `SSP1` block archive:** fixed-count independently decodable blocks with a footer Block Directory (`t_first_ms`, `t_last_ms`, per-channel `v_min`/`v_max`, CRC-32C) allow `O(log B)` time-range queries and zero-decode min/max overview downsampling for multi-year browser charts.
 
-- **`sub-seriespack-core`** (`sub_seriespack_core`): `#![no_std]` + `alloc` streaming DeXOR encoder/decoder, timestamp coder, and seekable block index.
-- **`sub-seriespack-cli`** (`sub-seriespack`): command-line tool for compressing, decompressing, time-range seeking, and verifying telemetry streams.
-- **`sub-seriespack-ffi`** (`libsub_seriespack`): panic-safe C99 FFI (`cdylib` + `staticlib` + `rlib`) with C header and `pkg-config` metadata.
-- **`sub-seriespack-wasm`** (`sub_seriespack_wasm`): `wasm-bindgen` bindings for client-side time-series decoding and range queries.
+The core codec is original `#![no_std]`, `#![forbid(unsafe_code)]` Rust with zero external compression crates.
 
-## Status
+## Crates
 
-Initial repository bootstrap. Wire format specification and crate implementation are in progress.
+- **`sub-seriespack-core`** (`sub_seriespack_core`): `#![no_std]`, `#![forbid(unsafe_code)]`. Compiles with **zero heap allocation (`--no-default-features`)** for bare-metal microcontrollers (ESP32, ARM Cortex-M, RISC-V) using `<= 128 bytes` of SRAM per stream. The default `alloc` feature adds the seekable `SSP1` multi-channel archive, `O(log B)` range queries, and min/max envelope rollups.
+- **`sub-seriespack-cli`** (`sub-seriespack`): command-line tool (`pack`, `unpack`, `query`, `info`, `verify`, `measure`) with CSV/JSONL I/O and a deterministic 1-year 4-channel environmental telemetry benchmark.
+- **`sub-seriespack-ffi`** (`libsub_seriespack`): panic-safe C99 FFI (`cdylib` + `staticlib` + `rlib`) shipping `include/sub_seriespack.h`, ELF SONAME `libsub_seriespack.so.0`, and `sub-seriespack.pc` — exposing both heap-free fixed-buffer streaming and `SSP1` archive APIs.
+- **`sub-seriespack-wasm`** (`sub_seriespack_wasm`): `#![forbid(unsafe_code)]` `wasm-bindgen` encoder, range decoder, and min/max overview decoder for `wasm32-unknown-unknown`.
+
+## Zero-`alloc` Microcontroller Usage (`#![no_std]`)
+
+Compile `sub-seriespack-core` with `--no-default-features` to run directly on ESP32, RISC-V, or ARM Cortex-M targets with zero dynamic memory allocation (`size_of::<DeXorEncoderF64>() <= 128` verified at compile time):
+
+```rust
+#![no_std]
+
+use sub_seriespack_core::{DeXorDecoderF64, DeXorEncoderF64, SliceBitReader, SliceBitWriter};
+
+let mut buf = [0u8; 256];
+let mut writer = SliceBitWriter::new(&mut buf);
+let mut enc = DeXorEncoderF64::new();
+
+enc.push(1_735_689_600_000, 21.40, &mut writer)?;
+enc.push(1_735_689_660_000, 21.42, &mut writer)?;
+enc.push(1_735_689_720_000, 21.42, &mut writer)?;
+enc.finish(&mut writer)?;
+let used = writer.finish()?;
+
+let mut reader = SliceBitReader::new(&buf[..used]);
+let mut dec = DeXorDecoderF64::new();
+while let Some((ts_ms, temp_c)) = dec.next(&mut reader)? {
+    // Bit-exact (ts_ms, temp_c) with O(1) SRAM state.
+}
+```
+
+## Seekable `SSP1` Archive (`alloc`)
+
+```rust
+use sub_seriespack_core::{pack_f64, SspArchive, DEFAULT_BLOCK_SAMPLES};
+
+let timestamps = [1_735_689_600_000i64, 1_735_689_660_000, 1_735_689_720_000];
+let temp_c = [21.40_f64, 21.42, 21.41];
+let rh_pct = [58.2_f64, 58.1, 58.3];
+
+let ssp = pack_f64(&timestamps, &[&temp_c, &rh_pct], DEFAULT_BLOCK_SAMPLES)?;
+let archive = SspArchive::open(&ssp)?;
+archive.verify()?;
+
+let window = archive.decode_range_f64(1_735_689_660_000, 1_735_689_720_000)?;
+let overview = archive.decode_minmax_bins(1_735_689_600_000, 1_735_689_720_000, 0, 512)?;
+```
+
+## Wire Format (`SSP1`)
+
+All integers are little-endian and all checksums use CRC-32C (Castagnoli):
+
+```text
+Header (40 bytes fixed):
+  [0..4]   magic            = "SSP1"
+  [4]      version          = 1
+  [5]      value_type       // 0 = F64, 1 = F32
+  [6]      flags            // bit 0 = MULTI_CHANNEL, bit 1 = HAS_FOOTER_INDEX
+  [7]      reserved         = 0
+  [8..12]  channel_count    u32 (>= 1)
+  [12..16] block_count      u32
+  [16..24] total_samples    u64
+  [24..32] index_offset     u64 (byte offset to footer Block Directory)
+  [32..36] index_byte_len   u32
+  [36..40] header_crc32     u32 (CRC-32C over bytes 0..36)
+
+Block Payloads (independently decodable, state resets per block):
+  u32 sample_count | i64 t0_ms | i64 dt0_ms | u32 ts_bit_len | [DoD bitstream]
+  for each channel:
+    u64/u32 first_value_bits | u32 channel_bit_len | [DeXOR bitstream]
+
+Footer Block Directory (at index_offset; 36 + 16 * channel_count bytes per block):
+  i64 t_first_ms | i64 t_last_ms | u64 byte_offset | u32 byte_len | u32 sample_count
+  for each channel: (f64 v_min, f64 v_max)
+  u32 block_crc32
+```
+
+Placing the Block Directory at the end enables single-pass streaming writes without buffering the entire archive.
+
+## CLI Quick Start
+
+```bash
+cargo build --release -p sub-seriespack-cli
+```
+
+```bash
+# Pack CSV or JSONL (UTC epoch ms timestamps + SI sensor columns) into SSP1
+sub-seriespack pack telemetry.csv telemetry.ssp --block-samples 1024
+
+# Inspect header, bit rates, and block directory
+sub-seriespack info telemetry.ssp --blocks
+
+# Seek a time range or compute zero-decode min/max chart bins
+sub-seriespack query telemetry.ssp 1735689600000 1736294400000 --channel 0 --format jsonl
+sub-seriespack query telemetry.ssp 1735689600000 1767225600000 --minmax-bins 512
+
+# Unpack back to CSV/JSONL and verify CRC-32C + bit-exact round-trip
+sub-seriespack unpack telemetry.ssp restored.csv
+sub-seriespack verify telemetry.ssp
+
+# Run the built-in 1-year (525,600 samples) 4-channel environmental telemetry benchmark
+sub-seriespack measure
+sub-seriespack measure --samples 16384   # fast smoke run
+```
+
+`measure` benchmarks a deterministic 4-channel decimal environmental sensor trace (air temperature `°C`, relative humidity `%`, `pH`, electrical conductivity `mS/cm`) and reports per-channel and geometric-mean `bits/value`, exact and jittered `bits/timestamp`, Gorilla binary-XOR and `zstd -19` baselines, single-core encode/decode `MB/s`, and 7-day range query latency.
+
+## C99 FFI
+
+Build the shared and static libraries:
+
+```bash
+cargo build --release -p sub-seriespack-ffi
+```
+
+`include/sub_seriespack.h` provides both a heap-free fixed-buffer streaming API (`sub_seriespack_stream_init` / `push` / `finish` and decoder `init` / `next`) for C/C++ firmware and an `SSP1` archive API (`sub_seriespack_pack_f64`, `sub_seriespack_decode_range_f64`, `sub_seriespack_decode_minmax_bins`, `sub_seriespack_free`).
+
+```bash
+cc -std=c99 -Wall -Wextra -Werror -pedantic my_app.c $(pkg-config --cflags --libs sub-seriespack) -o my_app
+```
+
+`packaging/smoke_c_ffi.c` exercises both the heap-free streaming codec and the `SSP1` archive API.
+
+## WebAssembly
+
+```bash
+cargo check -p sub-seriespack-wasm --target wasm32-unknown-unknown
+```
+
+```js
+import init, {
+  encode_f64,
+  decode_range_f64,
+  decode_minmax_bins,
+} from "./pkg/sub_seriespack_wasm.js";
+
+await init();
+
+// Pack single-channel telemetry in the browser
+const ssp = encode_f64(timestampsF64, valuesF64, 1024);
+
+// Instant 1-year chart overview directly from the block index: [t0, t1, vmin, vmax, ...]
+const bins = decode_minmax_bins(ssp, tYearStart, tYearEnd, 512);
+
+// Exact lossless zoom into a 7-day window
+const { timestamps, values } = decode_range_f64(ssp, tWindowStart, tWindowEnd);
+```
+
+## Debian Packages
+
+`packaging/build-debs.sh` builds three Debian packages and `SHA256SUMS`:
+
+- **`sub-seriespack`**: `/usr/bin/sub-seriespack`
+- **`libsubseriespack0`**: shared library `libsub_seriespack.so.0`
+- **`libsubseriespack-dev`**: `/usr/include/sub_seriespack.h`, `libsub_seriespack.a`, development symlink, and `sub-seriespack.pc`
+
+## Build & Verification
+
+```bash
+# Mandatory zero-alloc MCU gate
+cargo check --locked --no-default-features -p sub-seriespack-core
+cargo check --locked --no-default-features -p sub-seriespack-core --target x86_64-unknown-none
+
+# WebAssembly target check
+cargo check --locked -p sub-seriespack-wasm --target wasm32-unknown-unknown
+
+# Workspace lint and tests
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo test --locked --workspace --all-features --no-fail-fast
+```
 
 ## License
 

@@ -1,0 +1,460 @@
+//! Pure-`core` `#![no_std]` IEEE-754 decimal scaling helpers and exact power-of-10 LUTs.
+//!
+//! Avoids `std` / `libm` completely so `sub-seriespack-core --no-default-features` compiles
+//! cleanly on bare-metal microcontroller targets (`x86_64-unknown-none`, Cortex-M, RISC-V).
+
+/// Minimum supported DeXOR tail coordinate `q` (`10^-20`).
+pub const Q_MIN: i8 = -20;
+/// Maximum supported DeXOR tail coordinate `q` (`10^11`).
+pub const Q_MAX: i8 = 11;
+/// Bias added to `q` to encode as a 5-bit unsigned integer (`0..=31`).
+pub const Q_BIAS: i8 = 20;
+
+/// Maximum `delta = o - q` in F64 DeXOR mode (`0..=15`, 4-bit field).
+pub const MAX_DELTA_F64: u8 = 15;
+/// Maximum `delta = o - q` in F32 DeXOR mode (`0..=7`, 4-bit field).
+pub const MAX_DELTA_F32: u8 = 7;
+
+/// Fixed suffix bit width `ceil(log2(10^delta))` for `delta in 0..=15` (`arxiv:2601.00695`, Lemma 4).
+pub const L_BAR: [u8; 16] = [0, 4, 7, 10, 14, 17, 20, 24, 27, 30, 34, 37, 40, 44, 47, 50];
+
+/// Exact powers of 10 in `i64` for `0..=18`.
+pub const POW10_I64: [i64; 19] = [
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+    10_000_000_000,
+    100_000_000_000,
+    1_000_000_000_000,
+    10_000_000_000_000,
+    100_000_000_000_000,
+    1_000_000_000_000_000,
+    10_000_000_000_000_000,
+    100_000_000_000_000_000,
+    1_000_000_000_000_000_000,
+];
+
+/// Exact IEEE-754 `f64` powers of 10 for `10^0..=10^22` (all 23 are exact in `f64`).
+pub const POW10_F64: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+    1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+];
+
+/// Exact IEEE-754 `f32` powers of 10 for `10^0..=10^10` (all 11 are exact in `f32`).
+pub const POW10_F32: [f32; 11] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10,
+];
+
+/// Maximum exact integer magnitude in `f64` (`2^53`).
+pub const F64_MAX_EXACT_INT: i64 = 1i64 << 53;
+/// Maximum exact integer magnitude in `f32` (`2^24`).
+pub const F32_MAX_EXACT_INT: i64 = 1i64 << 24;
+
+/// Tolerance for near-integer detection during tail coordinate search (`arxiv:2601.00695`).
+pub const INT_TOL_F64: f64 = 1e-6;
+/// Tolerance for `f32` tail coordinate search.
+pub const INT_TOL_F32: f64 = 1e-5;
+/// Tight tolerance for `trunc_near` prefix extraction (corrects `0.29 * 100.0 = 28.999999999999996`).
+const TRUNC_NEAR_EPS: f64 = 1e-9;
+
+/// Pure-`core` absolute value for `f64`.
+#[inline(always)]
+pub const fn abs_f64(x: f64) -> f64 {
+    f64::from_bits(x.to_bits() & 0x7FFF_FFFF_FFFF_FFFF)
+}
+
+/// Pure-`core` absolute value for `f32`.
+#[inline(always)]
+pub const fn abs_f32(x: f32) -> f32 {
+    f32::from_bits(x.to_bits() & 0x7FFF_FFFF)
+}
+
+/// Returns `true` if `x` is a subnormal `f64`.
+#[inline(always)]
+pub const fn is_subnormal_f64(x: f64) -> bool {
+    let b = x.to_bits();
+    ((b >> 52) & 0x7FF) == 0 && (b & 0x000F_FFFF_FFFF_FFFF) != 0
+}
+
+/// Returns `true` if `x` is a subnormal `f32`.
+#[inline(always)]
+pub const fn is_subnormal_f32(x: f32) -> bool {
+    let b = x.to_bits();
+    ((b >> 23) & 0xFF) == 0 && (b & 0x007F_FFFF) != 0
+}
+
+/// Pure-`core` IEEE-754 truncation toward zero for `f64`.
+#[inline(always)]
+pub const fn trunc_f64(x: f64) -> f64 {
+    let bits = x.to_bits();
+    let exp = ((bits >> 52) & 0x7FF) as i32 - 1023;
+    if exp < 0 {
+        return f64::from_bits(bits & 0x8000_0000_0000_0000);
+    }
+    if exp >= 52 {
+        return x;
+    }
+    let frac_mask = (1u64 << (52 - exp)) - 1;
+    f64::from_bits(bits & !frac_mask)
+}
+
+/// Rounds a finite `f64` with `|x| < 2^52` to the nearest `i64` (half away from zero).
+#[inline(always)]
+pub fn round_to_i64_f64(x: f64) -> Option<i64> {
+    if !x.is_finite() || abs_f64(x) >= 4_503_599_627_370_496.0 {
+        return None;
+    }
+    let shifted = if x >= 0.0 { x + 0.5 } else { x - 0.5 };
+    Some(trunc_f64(shifted) as i64)
+}
+
+/// Scales `x` by `10^exp10` for `exp10 in -22..=22` using exact `f64` powers of 10.
+#[inline(always)]
+pub fn scale_f64_pow10(x: f64, exp10: i32) -> Option<f64> {
+    if exp10 == 0 {
+        Some(x)
+    } else if exp10 > 0 && exp10 <= 22 {
+        Some(x * POW10_F64[exp10 as usize])
+    } else if (-22..0).contains(&exp10) {
+        Some(x / POW10_F64[(-exp10) as usize])
+    } else {
+        None
+    }
+}
+
+/// Reconstructs an IEEE-754 `f64` from `(v_int, q)` via single-rounding multiply or divide.
+///
+/// By Clinger's theorem, whenever `|v_int| < 2^53` and `q in -22..=22`, both operands are
+/// exact in `f64`, so a single IEEE-754 hardware multiply/divide is 100% correctly rounded.
+#[inline(always)]
+pub fn decimal_to_f64(v_int: i64, q: i8) -> f64 {
+    let m = v_int as f64;
+    if q == 0 {
+        m
+    } else if q > 0 {
+        m * POW10_F64[q as usize]
+    } else {
+        m / POW10_F64[(-q) as usize]
+    }
+}
+
+/// Reconstructs an IEEE-754 `f32` from `(v_int, q)` deterministically.
+#[inline(always)]
+pub fn decimal_to_f32(v_int: i64, q: i8) -> f32 {
+    if (-10..=10).contains(&q) && v_int.unsigned_abs() < (F32_MAX_EXACT_INT as u64) {
+        let m = v_int as f32;
+        if q == 0 {
+            m
+        } else if q > 0 {
+            m * POW10_F32[q as usize]
+        } else {
+            m / POW10_F32[(-q) as usize]
+        }
+    } else {
+        decimal_to_f64(v_int, q) as f32
+    }
+}
+
+/// Truncates `scaled` toward zero into `i64`, snapping values within `1e-9` of an integer
+/// (e.g. `0.29 * 100.0 = 28.999999999999996 -> 29`) so binary representation jitter does
+/// not shift decimal prefix boundaries.
+#[inline(always)]
+fn trunc_near_i64(scaled: f64) -> Option<i64> {
+    if !scaled.is_finite() || abs_f64(scaled) >= 4_503_599_627_370_496.0 {
+        return None;
+    }
+    let nearest = round_to_i64_f64(scaled)?;
+    if abs_f64(scaled - (nearest as f64)) < TRUNC_NEAR_EPS {
+        Some(nearest)
+    } else {
+        Some(trunc_f64(scaled) as i64)
+    }
+}
+
+/// Deterministic prefix computation shared by BOTH F64 encoder and decoder.
+///
+/// Computes `(alpha_int, alpha_scaled)` at coordinate `o = q + delta` from `prev_bits`.
+/// Returns `(0, 0)` if `prev_bits` is non-finite, out of safe exact integer range, or if
+/// `alpha_int * 10^delta` would exceed `F64_MAX_EXACT_INT`.
+#[inline]
+pub fn compute_alpha_pair_f64(prev_bits: u64, q: i8, delta: u8) -> (i64, i64) {
+    let prev = f64::from_bits(prev_bits);
+    if !prev.is_finite() || delta > MAX_DELTA_F64 {
+        return (0, 0);
+    }
+    let o = (q as i32) + (delta as i32);
+    let Some(scaled) = scale_f64_pow10(prev, -o) else {
+        return (0, 0);
+    };
+    let Some(alpha_int) = trunc_near_i64(scaled) else {
+        return (0, 0);
+    };
+    let Some(alpha_scaled) = alpha_int.checked_mul(POW10_I64[delta as usize]) else {
+        return (0, 0);
+    };
+    if alpha_scaled.unsigned_abs() >= (F64_MAX_EXACT_INT as u64) {
+        return (0, 0);
+    }
+    (alpha_int, alpha_scaled)
+}
+
+/// Deterministic prefix computation shared by BOTH F32 encoder and decoder.
+#[inline]
+pub fn compute_alpha_pair_f32(prev_bits: u32, q: i8, delta: u8) -> (i64, i64) {
+    let prev = f32::from_bits(prev_bits) as f64;
+    if !prev.is_finite() || delta > MAX_DELTA_F32 {
+        return (0, 0);
+    }
+    let o = (q as i32) + (delta as i32);
+    let Some(scaled) = scale_f64_pow10(prev, -o) else {
+        return (0, 0);
+    };
+    let Some(alpha_int) = trunc_near_i64(scaled) else {
+        return (0, 0);
+    };
+    let Some(alpha_scaled) = alpha_int.checked_mul(POW10_I64[delta as usize]) else {
+        return (0, 0);
+    };
+    if alpha_scaled.unsigned_abs() >= (F32_MAX_EXACT_INT as u64) {
+        return (0, 0);
+    }
+    (alpha_int, alpha_scaled)
+}
+
+/// Checks whether `v` is represented bit-exactly at decimal tail coordinate `q` in `f64`,
+/// returning its integer mantissa `v_int` (`|v_int| < 2^52`) on exact match.
+#[inline]
+pub fn exact_int_at_q_f64(v: f64, v_bits: u64, q: i8) -> Option<i64> {
+    let scaled = scale_f64_pow10(v, -(q as i32))?;
+    let v_int = round_to_i64_f64(scaled)?;
+    if decimal_to_f64(v_int, q).to_bits() == v_bits {
+        Some(v_int)
+    } else {
+        None
+    }
+}
+
+/// Checks whether `v` is represented bit-exactly at decimal tail coordinate `q` in `f32`,
+/// returning its integer mantissa `v_int` (`|v_int| < 2^24`) on exact match.
+#[inline]
+pub fn exact_int_at_q_f32(v: f32, v_bits: u32, q: i8) -> Option<i64> {
+    let scaled = scale_f64_pow10(v as f64, -(q as i32))?;
+    let v_int = round_to_i64_f64(scaled)?;
+    if v_int.unsigned_abs() >= (F32_MAX_EXACT_INT as u64) {
+        return None;
+    }
+    if decimal_to_f32(v_int, q).to_bits() == v_bits {
+        Some(v_int)
+    } else {
+        None
+    }
+}
+
+/// Locality-aware tail coordinate search `get_tail(v, q_hint)` for `f64` (`arxiv:2601.00695`).
+///
+/// Returns `(q, v_int)` where `q in Q_MIN..=Q_MAX` is the maximal decimal tail coordinate
+/// such that `decimal_to_f64(v_int, q).to_bits() == v_bits`.
+#[inline]
+pub fn find_tail_f64(v: f64, v_bits: u64, q_hint: i8) -> Option<(i8, i64)> {
+    if v_bits == 0 {
+        return Some((0, 0));
+    }
+    let mut q = q_hint.clamp(Q_MIN, Q_MAX);
+    // Check whether v * 10^-q is close to an integer (and verify exactness).
+    let near_int = |cand_q: i8| -> Option<i64> {
+        let scaled = scale_f64_pow10(v, -(cand_q as i32))?;
+        let rounded = round_to_i64_f64(scaled)?;
+        if abs_f64(scaled - (rounded as f64)) < INT_TOL_F64
+            && decimal_to_f64(rounded, cand_q).to_bits() == v_bits
+        {
+            Some(rounded)
+        } else {
+            None
+        }
+    };
+
+    if let Some(mut best_int) = near_int(q) {
+        // Search forward (larger q = fewer fractional digits) while still exact.
+        while q < Q_MAX {
+            let next_q = q + 1;
+            if best_int % 10 == 0 {
+                let candidate = best_int / 10;
+                if decimal_to_f64(candidate, next_q).to_bits() == v_bits {
+                    q = next_q;
+                    best_int = candidate;
+                    continue;
+                }
+            }
+            break;
+        }
+        return Some((q, best_int));
+    }
+
+    // Search backward (smaller q = more fractional digits) until exact.
+    while q > Q_MIN {
+        q -= 1;
+        if let Some(v_int) = near_int(q) {
+            return Some((q, v_int));
+        }
+    }
+    None
+}
+
+/// Locality-aware tail coordinate search `get_tail(v, q_hint)` for `f32`.
+#[inline]
+pub fn find_tail_f32(v: f32, v_bits: u32, q_hint: i8) -> Option<(i8, i64)> {
+    if v_bits == 0 {
+        return Some((0, 0));
+    }
+    let mut q = q_hint.clamp(Q_MIN, Q_MAX);
+    let near_int = |cand_q: i8| -> Option<i64> {
+        let scaled = scale_f64_pow10(v as f64, -(cand_q as i32))?;
+        let rounded = round_to_i64_f64(scaled)?;
+        if rounded.unsigned_abs() >= (F32_MAX_EXACT_INT as u64) {
+            return None;
+        }
+        if abs_f64(scaled - (rounded as f64)) < INT_TOL_F32
+            && decimal_to_f32(rounded, cand_q).to_bits() == v_bits
+        {
+            Some(rounded)
+        } else {
+            None
+        }
+    };
+
+    if let Some(mut best_int) = near_int(q) {
+        while q < Q_MAX {
+            let next_q = q + 1;
+            if best_int % 10 == 0 {
+                let candidate = best_int / 10;
+                if decimal_to_f32(candidate, next_q).to_bits() == v_bits {
+                    q = next_q;
+                    best_int = candidate;
+                    continue;
+                }
+            }
+            break;
+        }
+        return Some((q, best_int));
+    }
+
+    while q > Q_MIN {
+        q -= 1;
+        if let Some(v_int) = near_int(q) {
+            return Some((q, v_int));
+        }
+    }
+    None
+}
+
+/// Computes the minimal suffix width `delta in 0..=max_delta` such that `v_int` and
+/// `compute_alpha_pair(prev_bits, q, delta)` share their decimal prefix and satisfy
+/// Lemma 3 sign consistency (`|beta| < 10^delta`).
+#[inline]
+pub fn find_min_delta_f64(prev_bits: u64, v_int: i64, q: i8) -> Option<(u8, i64, i64, i64)> {
+    // Fast initial estimate from prev_int at scale q when available.
+    let mut start_delta: u8 = 0;
+    let prev = f64::from_bits(prev_bits);
+    if prev.is_finite() {
+        if let Some(ps) = scale_f64_pow10(prev, -(q as i32)) {
+            if let Some(prev_int) = trunc_near_i64(ps) {
+                if (prev_int ^ v_int) >= 0 {
+                    // Same sign: find smallest d where prev_int / 10^d == v_int / 10^d.
+                    let mut p = prev_int;
+                    let mut c = v_int;
+                    let mut d = 0u8;
+                    while p != c && d < MAX_DELTA_F64 {
+                        p /= 10;
+                        c /= 10;
+                        d += 1;
+                    }
+                    start_delta = d;
+                } else {
+                    // Opposite sign: alpha_int must be 0 -> need |v_int| < 10^d.
+                    let mag = v_int.unsigned_abs();
+                    let mut d = 0u8;
+                    while d <= MAX_DELTA_F64 && mag >= (POW10_I64[d as usize] as u64) {
+                        d += 1;
+                    }
+                    start_delta = d;
+                }
+            }
+        }
+    }
+
+    let mut d = start_delta;
+    while d <= MAX_DELTA_F64 {
+        let (alpha_int, alpha_scaled) = compute_alpha_pair_f64(prev_bits, q, d);
+        if let Some(beta) = v_int.checked_sub(alpha_scaled) {
+            let sign_ok = if alpha_int > 0 {
+                beta >= 0
+            } else if alpha_int < 0 {
+                beta <= 0
+            } else {
+                true
+            };
+            if sign_ok && beta.unsigned_abs() < (POW10_I64[d as usize] as u64) {
+                return Some((d, alpha_int, alpha_scaled, beta));
+            }
+        }
+        d += 1;
+    }
+    None
+}
+
+/// F32 counterpart of [`find_min_delta_f64`].
+#[inline]
+pub fn find_min_delta_f32(prev_bits: u32, v_int: i64, q: i8) -> Option<(u8, i64, i64, i64)> {
+    let mut start_delta: u8 = 0;
+    let prev = f32::from_bits(prev_bits) as f64;
+    if prev.is_finite() {
+        if let Some(ps) = scale_f64_pow10(prev, -(q as i32)) {
+            if let Some(prev_int) = trunc_near_i64(ps) {
+                if (prev_int ^ v_int) >= 0 {
+                    let mut p = prev_int;
+                    let mut c = v_int;
+                    let mut d = 0u8;
+                    while p != c && d < MAX_DELTA_F32 {
+                        p /= 10;
+                        c /= 10;
+                        d += 1;
+                    }
+                    start_delta = d;
+                } else {
+                    let mag = v_int.unsigned_abs();
+                    let mut d = 0u8;
+                    while d <= MAX_DELTA_F32 && mag >= (POW10_I64[d as usize] as u64) {
+                        d += 1;
+                    }
+                    start_delta = d;
+                }
+            }
+        }
+    }
+
+    let mut d = start_delta;
+    while d <= MAX_DELTA_F32 {
+        let (alpha_int, alpha_scaled) = compute_alpha_pair_f32(prev_bits, q, d);
+        if let Some(beta) = v_int.checked_sub(alpha_scaled) {
+            let sign_ok = if alpha_int > 0 {
+                beta >= 0
+            } else if alpha_int < 0 {
+                beta <= 0
+            } else {
+                true
+            };
+            if sign_ok && beta.unsigned_abs() < (POW10_I64[d as usize] as u64) {
+                return Some((d, alpha_int, alpha_scaled, beta));
+            }
+        }
+        d += 1;
+    }
+    None
+}

@@ -1,0 +1,12 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: sub-seriespack
+Description: SubSeriesPack C99 streaming DeXOR time-series codec
+URL: https://git.exil.es/algo/SubSeriesPack
+Version: @VERSION@
+Libs: -L${libdir} -lsub_seriespack
+Libs.private: -lpthread -ldl -lm
+Cflags: -I${includedir}

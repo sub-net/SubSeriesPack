@@ -1,0 +1,20 @@
+[package]
+name = "sub-seriespack-wasm"
+description = "WebAssembly (wasm-bindgen) encoder and decoder for SubSeriesPack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["timeseries", "telemetry", "dexor", "wasm", "webassembly"]
+categories = ["compression", "wasm"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+js-sys = "0.3"
+sub-seriespack-core = { path = "../sub-seriespack-core" }
+wasm-bindgen = "0.2"

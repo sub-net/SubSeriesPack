@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sub-seriespack-core",
+    "crates/sub-seriespack-cli",
+    "crates/sub-seriespack-ffi",
+    "crates/sub-seriespack-wasm",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+license = "MIT"
+repository = "https://git.exil.es/algo/SubSeriesPack"
+authors = ["Sub-Net e.U. <info@sub-net.at>", "SubSeriesPack contributors"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

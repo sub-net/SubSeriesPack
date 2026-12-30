@@ -1,0 +1,20 @@
+[package]
+name = "sub-seriespack-core"
+description = "SubSeriesPack: no_std DeXOR decimal-space XOR streaming floating-point time-series codec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["timeseries", "compression", "dexor", "no-std", "telemetry"]
+categories = ["compression", "encoding", "no-std", "embedded"]
+
+[features]
+default = ["alloc"]
+alloc = []
+
+[lib]
+path = "src/lib.rs"
+crate-type = ["lib"]
