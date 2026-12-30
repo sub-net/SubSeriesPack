@@ -170,7 +170,62 @@ impl SspHeader {
     }
 }
 
-/// One entry in the `SSP1` Block Directory footer.
+/// Flat, `Copy` per-block metadata parsed from the `SSP1` Block Directory without per-block
+/// heap allocations. Per-channel `(v_min, v_max)` summaries remain zero-copy in the archive slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockMeta {
+    /// Minimum timestamp (`i64` UTC ms) present in this block.
+    pub t_first_ms: i64,
+    /// Maximum timestamp (`i64` UTC ms) present in this block.
+    pub t_last_ms: i64,
+    /// Byte offset of this block payload from the start of the archive.
+    pub byte_offset: u64,
+    /// Byte length of this block payload.
+    pub byte_len: u32,
+    /// Number of samples stored in this block (`>= 1`).
+    pub sample_count: u32,
+    /// CRC-32C checksum over the raw block payload bytes.
+    pub block_crc32: u32,
+}
+
+impl BlockMeta {
+    /// Parses one flat [`BlockMeta`] from a directory entry slice of exact size `entry_len`.
+    #[cfg(feature = "alloc")]
+    #[inline]
+    pub(crate) fn decode_from_entry(entry: &[u8]) -> Result<Self, SeriesError> {
+        if entry.len() < 36 {
+            return Err(SeriesError::UnexpectedEof);
+        }
+        let t_first_ms = i64::from_le_bytes([
+            entry[0], entry[1], entry[2], entry[3], entry[4], entry[5], entry[6], entry[7],
+        ]);
+        let t_last_ms = i64::from_le_bytes([
+            entry[8], entry[9], entry[10], entry[11], entry[12], entry[13], entry[14], entry[15],
+        ]);
+        let byte_offset = u64::from_le_bytes([
+            entry[16], entry[17], entry[18], entry[19], entry[20], entry[21], entry[22], entry[23],
+        ]);
+        let byte_len = u32::from_le_bytes([entry[24], entry[25], entry[26], entry[27]]);
+        let sample_count = u32::from_le_bytes([entry[28], entry[29], entry[30], entry[31]]);
+        let crc_off = entry.len() - 4;
+        let block_crc32 = u32::from_le_bytes([
+            entry[crc_off],
+            entry[crc_off + 1],
+            entry[crc_off + 2],
+            entry[crc_off + 3],
+        ]);
+        Ok(Self {
+            t_first_ms,
+            t_last_ms,
+            byte_offset,
+            byte_len,
+            sample_count,
+            block_crc32,
+        })
+    }
+}
+
+/// One full entry in the `SSP1` Block Directory footer (including owned per-channel min/max).
 #[cfg(feature = "alloc")]
 #[derive(Debug, Clone, PartialEq)]
 pub struct BlockIndexEntry {
@@ -215,18 +270,7 @@ impl BlockIndexEntry {
         if slice.len() < entry_len {
             return Err(SeriesError::UnexpectedEof);
         }
-        let t_first_ms = i64::from_le_bytes([
-            slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
-        ]);
-        let t_last_ms = i64::from_le_bytes([
-            slice[8], slice[9], slice[10], slice[11], slice[12], slice[13], slice[14], slice[15],
-        ]);
-        let byte_offset = u64::from_le_bytes([
-            slice[16], slice[17], slice[18], slice[19], slice[20], slice[21], slice[22], slice[23],
-        ]);
-        let byte_len = u32::from_le_bytes([slice[24], slice[25], slice[26], slice[27]]);
-        let sample_count = u32::from_le_bytes([slice[28], slice[29], slice[30], slice[31]]);
-
+        let meta = BlockMeta::decode_from_entry(&slice[..entry_len])?;
         let mut pos = 32usize;
         let mut channel_minmax = Vec::with_capacity(channel_count as usize);
         for _ in 0..channel_count {
@@ -254,20 +298,16 @@ impl BlockIndexEntry {
             pos += 8;
             channel_minmax.push((vmin, vmax));
         }
-        let block_crc32 =
-            u32::from_le_bytes([slice[pos], slice[pos + 1], slice[pos + 2], slice[pos + 3]]);
-        pos += 4;
-        debug_assert_eq!(pos, entry_len);
 
         Ok((
             Self {
-                t_first_ms,
-                t_last_ms,
-                byte_offset,
-                byte_len,
-                sample_count,
+                t_first_ms: meta.t_first_ms,
+                t_last_ms: meta.t_last_ms,
+                byte_offset: meta.byte_offset,
+                byte_len: meta.byte_len,
+                sample_count: meta.sample_count,
                 channel_minmax,
-                block_crc32,
+                block_crc32: meta.block_crc32,
             },
             &slice[entry_len..],
         ))

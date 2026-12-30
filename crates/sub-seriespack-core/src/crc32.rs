@@ -1,9 +1,11 @@
-//! Pure-Rust `#![no_std]` CRC-32C (Castagnoli, reflected polynomial `0x82F63B78`).
+//! Pure-Rust `#![no_std]` `#![forbid(unsafe_code)]` Slicing-by-8 CRC-32C (Castagnoli,
+//! reflected polynomial `0x82F63B78`).
 
 const CRC32C_POLY: u32 = 0x82F6_3B78;
 
-const CRC32C_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
+/// 8×256 slicing-by-8 lookup tables in `.rodata` (8 KiB total, zero heap/RAM).
+const CRC32C_TABLES: [[u32; 256]; 8] = {
+    let mut tables = [[0u32; 256]; 8];
     let mut i = 0usize;
     while i < 256 {
         let mut crc = i as u32;
@@ -16,13 +18,24 @@ const CRC32C_TABLE: [u32; 256] = {
             }
             bit += 1;
         }
-        table[i] = crc;
+        tables[0][i] = crc;
         i += 1;
     }
-    table
+
+    let mut t = 1usize;
+    while t < 8 {
+        let mut j = 0usize;
+        while j < 256 {
+            let prev = tables[t - 1][j];
+            tables[t][j] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            j += 1;
+        }
+        t += 1;
+    }
+    tables
 };
 
-/// Incremental CRC-32C (Castagnoli) hasher.
+/// Incremental CRC-32C (Castagnoli) hasher using slicing-by-8 acceleration.
 #[derive(Debug, Clone, Copy)]
 pub struct Crc32cHasher {
     state: u32,
@@ -35,13 +48,26 @@ impl Crc32cHasher {
         Self { state: 0xFFFF_FFFF }
     }
 
-    /// Feeds a byte slice into the checksum state.
+    /// Feeds a byte slice into the checksum state (8 bytes/iteration fast path).
     #[inline]
     pub fn update(&mut self, data: &[u8]) {
         let mut crc = self.state;
-        for &b in data {
+        let mut chunks = data.chunks_exact(8);
+        for c in &mut chunks {
+            let lo = u32::from_le_bytes([c[0], c[1], c[2], c[3]]) ^ crc;
+            let hi = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+            crc = CRC32C_TABLES[7][(lo & 0xFF) as usize]
+                ^ CRC32C_TABLES[6][((lo >> 8) & 0xFF) as usize]
+                ^ CRC32C_TABLES[5][((lo >> 16) & 0xFF) as usize]
+                ^ CRC32C_TABLES[4][(lo >> 24) as usize]
+                ^ CRC32C_TABLES[3][(hi & 0xFF) as usize]
+                ^ CRC32C_TABLES[2][((hi >> 8) & 0xFF) as usize]
+                ^ CRC32C_TABLES[1][((hi >> 16) & 0xFF) as usize]
+                ^ CRC32C_TABLES[0][(hi >> 24) as usize];
+        }
+        for &b in chunks.remainder() {
             let idx = ((crc ^ (b as u32)) & 0xFF) as usize;
-            crc = (crc >> 8) ^ CRC32C_TABLE[idx];
+            crc = (crc >> 8) ^ CRC32C_TABLES[0][idx];
         }
         self.state = crc;
     }

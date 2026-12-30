@@ -40,8 +40,9 @@ pub use timestamp::{
     zigzag_encode_i64, TimestampDecoder, TimestampEncoder,
 };
 pub use wire::{
-    SspHeader, ValueType, DEFAULT_BLOCK_SAMPLES, FLAG_HAS_FOOTER_INDEX, FLAG_MULTI_CHANNEL,
-    MAX_BLOCK_SAMPLES, MAX_CHANNELS, MIN_BLOCK_SAMPLES, SSP1_HEADER_LEN, SSP1_MAGIC, SSP1_VERSION,
+    BlockMeta, SspHeader, ValueType, DEFAULT_BLOCK_SAMPLES, FLAG_HAS_FOOTER_INDEX,
+    FLAG_MULTI_CHANNEL, MAX_BLOCK_SAMPLES, MAX_CHANNELS, MIN_BLOCK_SAMPLES, SSP1_HEADER_LEN,
+    SSP1_MAGIC, SSP1_VERSION,
 };
 
 #[cfg(feature = "alloc")]
@@ -54,6 +55,7 @@ pub use bits::VecBitWriter;
 #[cfg(feature = "alloc")]
 pub use wire::BlockIndexEntry;
 
-// Verify FFI fixed-buffer streaming helper states also fit within 128 bytes of SRAM.
-const _: () = assert!(core::mem::size_of::<FixedBufStreamStateF64>() <= 128);
-const _: () = assert!(core::mem::size_of::<FixedBufDecodeStateF64>() <= 128);
+// Verify FFI fixed-buffer streaming helper states fit within <= 104 B (leaving >= 24 B for C ABI
+// wrapper metadata inside the 128-byte opaque struct).
+const _: () = assert!(core::mem::size_of::<FixedBufStreamStateF64>() <= 104);
+const _: () = assert!(core::mem::size_of::<FixedBufDecodeStateF64>() <= 104);

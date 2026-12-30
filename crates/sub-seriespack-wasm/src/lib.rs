@@ -198,7 +198,7 @@ pub struct ArchiveInfoHost {
 pub fn archive_info_inner(ssp: &[u8]) -> Result<ArchiveInfoHost, String> {
     let archive = SspArchive::open(ssp).map_err(|e| e.to_string())?;
     let hdr = archive.header();
-    let blocks = archive.blocks();
+    let blocks = archive.block_metas();
     let t_first_ms = blocks.iter().map(|b| b.t_first_ms).min();
     let t_last_ms = blocks.iter().map(|b| b.t_last_ms).max();
     let value_type = match hdr.value_type {

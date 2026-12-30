@@ -1,0 +1,48 @@
+name: Benchmark
+
+on:
+  push:
+    branches: [master, main]
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+concurrency:
+  group: subseriespack-bench-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bench:
+    runs-on: linux-amd64
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build release CLI
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          export CARGO_TARGET_DIR="${RUNNER_TEMP:-/tmp}/subseriespack-bench-target"
+          rm -rf "${CARGO_TARGET_DIR}"
+          mkdir -p "${CARGO_TARGET_DIR}"
+          cargo build --locked --release -p sub-seriespack-cli --bin sub-seriespack
+
+      - name: Run Section 5.2 gate check and 4-profile stress suite
+        run: |
+          set -euo pipefail
+          bin="${RUNNER_TEMP:-/tmp}/subseriespack-bench-target/release/sub-seriespack"
+          if command -v zstd >/dev/null 2>&1; then
+            zstd --version
+          else
+            echo "note: zstd not found; zstd-19 baseline skipped"
+          fi
+          echo "=== Section 5.2 gate check ==="
+          "${bin}" measure --check-gates
+          echo "=== 4-profile benchmark suite ==="
+          "${bin}" measure --suite
+
+      - name: Clean up temporary directories
+        if: always()
+        run: |
+          set -euo pipefail
+          rm -rf "${RUNNER_TEMP:-/tmp}/subseriespack-bench-target"

@@ -35,6 +35,37 @@ fn crc32c_known_vector() {
     // RFC 3720 / Castagnoli check value for ASCII "123456789".
     assert_eq!(crc32c(b"123456789"), 0xE306_9283);
     assert_eq!(crc32c(b""), 0x0000_0000);
+
+    // Cross-check slicing-by-8 against bit-serial reference across lengths 0..=131 and chunk splits.
+    let reference = |data: &[u8]| -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                if (crc & 1) != 0 {
+                    crc = (crc >> 1) ^ 0x82F6_3B78;
+                } else {
+                    crc >>= 1;
+                }
+            }
+        }
+        !crc
+    };
+    let mut rng = Rng64::new(0xC001_D00D_1234_5678u64);
+    let mut buf = vec![0u8; 4099];
+    for b in &mut buf {
+        *b = (rng.next_u64() & 0xFF) as u8;
+    }
+    for len in 0..=131 {
+        assert_eq!(crc32c(&buf[..len]), reference(&buf[..len]), "len={len}");
+    }
+    assert_eq!(crc32c(&buf), reference(&buf));
+    // Verify incremental hashing across arbitrary slice boundaries matches one-shot.
+    let mut h = sub_seriespack_core::Crc32cHasher::new();
+    h.update(&buf[..13]);
+    h.update(&buf[13..1024]);
+    h.update(&buf[1024..]);
+    assert_eq!(h.finalize(), reference(&buf));
 }
 
 #[test]
@@ -736,4 +767,86 @@ fn adversarial_corrupted_archives_return_err_without_panic() {
         BlockWriter::new_f64(1, 100_000).unwrap_err(),
         SeriesError::InvalidBlockSamples
     );
+}
+
+#[test]
+fn stress_noisy_multiscale_and_high_precision_bit_exact_and_flat_meta() {
+    let n = 4_096usize;
+    let mut rng = Rng64::new(0x9988_7766_5544_3322u64);
+    let ts: Vec<i64> = (0..n).map(|i| 1_735_689_600_000i64 + (i as i64) * 1000).collect();
+
+    // 1. Noisy decimal dp=6 (delta=2..4)
+    let mut noisy_dp6 = Vec::with_capacity(n);
+    let mut cur = 123_456i64;
+    for _ in 0..n {
+        cur = (cur + rng.next_i64_range(-950, 950)).clamp(-999_999, 999_999);
+        noisy_dp6.push((cur as f64) / 1000.0);
+    }
+
+    // 2. Multi-scale shifting q in -4..=+2
+    let scales = [1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0, 100.0];
+    let mut var_q = Vec::with_capacity(n);
+    for i in 0..n {
+        let s = scales[(i / 37) % scales.len()];
+        let mant = rng.next_i64_range(-5000, 5000) as f64;
+        var_q.push(mant * s);
+    }
+
+    // 3. High-precision dp=16 scientific stream (exercises Exception Handler + fast-reject find_tail)
+    let mut high_dp16 = Vec::with_capacity(n);
+    let mut acc = 101_325.123_456_789_f64;
+    for _ in 0..n {
+        let u = ((rng.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+        acc += (u - 0.5) * 17.314_159_265_358_979;
+        high_dp16.push(acc);
+    }
+
+    let packed = pack_f64(&ts, &[&noisy_dp6, &var_q, &high_dp16], 256).unwrap();
+    let archive = SspArchive::open(&packed).unwrap();
+    archive.verify().unwrap();
+
+    // Flat BlockMeta + zero-alloc block_channel_minmax must match owned blocks() entry-for-entry.
+    let metas = archive.block_metas();
+    let owned = archive.blocks();
+    assert_eq!(metas.len(), owned.len());
+    for (idx, (m, o)) in metas.iter().zip(owned.iter()).enumerate() {
+        assert_eq!(m.t_first_ms, o.t_first_ms);
+        assert_eq!(m.t_last_ms, o.t_last_ms);
+        assert_eq!(m.byte_offset, o.byte_offset);
+        assert_eq!(m.byte_len, o.byte_len);
+        assert_eq!(m.sample_count, o.sample_count);
+        assert_eq!(m.block_crc32, o.block_crc32);
+        for (c, &(exp_lo, exp_hi)) in o.channel_minmax.iter().enumerate() {
+            let (lo, hi) = archive.block_channel_minmax(idx, c).unwrap();
+            assert_eq!(lo.to_bits(), exp_lo.to_bits());
+            assert_eq!(hi.to_bits(), exp_hi.to_bits());
+        }
+    }
+
+    let decoded = archive.decode_all_f64().unwrap();
+    assert_eq!(decoded.timestamps, ts);
+    let orig = [&noisy_dp6, &var_q, &high_dp16];
+    for c in 0..3 {
+        assert_eq!(decoded.channels[c].len(), n);
+        for i in 0..n {
+            assert_eq!(
+                decoded.channels[c][i].to_bits(),
+                orig[c][i].to_bits(),
+                "stress ch={c} idx={i} mismatch"
+            );
+        }
+    }
+
+    // Verify F32 batched decode across noisy + shifting + random patterns as well.
+    let f32_ch0: Vec<f32> = noisy_dp6.iter().map(|&v| v as f32).collect();
+    let f32_ch1: Vec<f32> = var_q.iter().map(|&v| v as f32).collect();
+    let packed32 = pack_f32(&ts, &[&f32_ch0, &f32_ch1], 256).unwrap();
+    let arch32 = SspArchive::open(&packed32).unwrap();
+    arch32.verify().unwrap();
+    let dec32 = arch32.decode_all_f32().unwrap();
+    assert_eq!(dec32.timestamps, ts);
+    for i in 0..n {
+        assert_eq!(dec32.channels[0][i].to_bits(), f32_ch0[i].to_bits());
+        assert_eq!(dec32.channels[1][i].to_bits(), f32_ch1[i].to_bits());
+    }
 }

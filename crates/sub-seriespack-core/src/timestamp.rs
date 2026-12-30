@@ -4,6 +4,8 @@
 //! negative deltas, out-of-order samples, and multi-day outages) round-trip losslessly without
 //! signed overflow.
 
+#[cfg(feature = "alloc")]
+use crate::bits::SliceBitReader;
 use crate::bits::{BitReader, BitWriter};
 use crate::error::SeriesError;
 
@@ -27,7 +29,7 @@ pub const fn zigzag_decode_i64(u: u64) -> i64 {
 /// - Else: `1111` + 6-bit `(bit_len - 12)` (`1..=52` -> `13..=64` bits) + `bit_len` bits of `zigzag(D)`
 ///
 /// The `1111_000000` code (`k = 0`) is reserved as the streaming end-of-stream sentinel.
-#[inline]
+#[inline(always)]
 pub fn encode_dod<W: BitWriter>(dod: i64, out: &mut W) -> Result<(), SeriesError> {
     if dod == 0 {
         out.write_bits(0, 1)
@@ -45,8 +47,12 @@ pub fn encode_dod<W: BitWriter>(dod: i64, out: &mut W) -> Result<(), SeriesError
         // Because |dod| > 2048, zz >= 4097, so bit_len is always in 13..=64.
         let bit_len = (64 - zz.leading_zeros()) as u8;
         let tag = (0b1111u64 << 6) | ((bit_len - 12) as u64);
-        out.write_bits(tag, 10)?;
-        out.write_bits(zz, bit_len)
+        if bit_len <= 54 {
+            out.write_bits((tag << bit_len) | zz, 10 + bit_len)
+        } else {
+            out.write_bits(tag, 10)?;
+            out.write_bits(zz, bit_len)
+        }
     }
 }
 
@@ -56,8 +62,8 @@ pub fn encode_dod_eof<W: BitWriter>(out: &mut W) -> Result<(), SeriesError> {
     out.write_bits(0b1111_000000u64, 10)
 }
 
-/// Decodes one DoD value, returning `Ok(None)` if the streaming EOF sentinel (`1111_000000`)
-/// is encountered.
+/// Decodes one DoD value from any [`BitReader`], returning `Ok(None)` if the streaming EOF
+/// sentinel (`1111_000000`) is encountered.
 #[inline]
 pub fn decode_dod_or_eof<R: BitReader>(inp: &mut R) -> Result<Option<i64>, SeriesError> {
     if !inp.read_bit()? {
@@ -96,6 +102,49 @@ pub fn decode_dod<R: BitReader>(inp: &mut R) -> Result<i64, SeriesError> {
     }
 }
 
+/// Fast peek-dispatched DoD decoder specialized for [`SliceBitReader`] using single-instruction
+/// `(!peek).leading_zeros()` unary prefix decoding.
+#[cfg(feature = "alloc")]
+#[inline(always)]
+pub(crate) fn decode_dod_fast(inp: &mut SliceBitReader<'_>) -> Result<i64, SeriesError> {
+    let peek = inp.peek_u64(16);
+    let ones = (!peek).leading_zeros();
+    match ones {
+        0 => {
+            inp.consume(1)?;
+            Ok(0)
+        }
+        1 => {
+            inp.consume(9)?;
+            let payload = ((peek >> 55) & 0x7F) as i64;
+            Ok(payload - 63)
+        }
+        2 => {
+            inp.consume(12)?;
+            let payload = ((peek >> 52) & 0x1FF) as i64;
+            Ok(payload - 255)
+        }
+        3 => {
+            inp.consume(16)?;
+            let payload = ((peek >> 48) & 0xFFF) as i64;
+            Ok(payload - 2047)
+        }
+        _ => {
+            inp.consume(10)?;
+            let code = ((peek >> 54) & 0x3F) as u8;
+            if code == 0 {
+                return Err(SeriesError::CorruptedStream("unexpected DoD EOF sentinel"));
+            }
+            if code > 52 {
+                return Err(SeriesError::CorruptedStream("invalid DoD escape bit length"));
+            }
+            let bit_len = code + 12;
+            let zz = inp.read_bits(bit_len)?;
+            Ok(zigzag_decode_i64(zz))
+        }
+    }
+}
+
 /// Stateful `O(1)` Delta-of-Delta timestamp encoder.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TimestampEncoder {
@@ -131,7 +180,7 @@ impl TimestampEncoder {
 
     /// Encodes the next timestamp `ts_ms` for block mode (where `t0` and `dt0` are in the header
     /// and `count >= 2`).
-    #[inline]
+    #[inline(always)]
     pub fn push_block_next<W: BitWriter>(
         &mut self,
         ts_ms: i64,

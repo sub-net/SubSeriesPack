@@ -9,9 +9,9 @@ use crate::bits::{BitReader, BitWriter, SliceBitReader, VecBitWriter};
 use crate::crc32::crc32c;
 use crate::dexor::{DeXorValueStateF32, DeXorValueStateF64};
 use crate::error::SeriesError;
-use crate::timestamp::{TimestampDecoder, TimestampEncoder};
+use crate::timestamp::{decode_dod_fast, TimestampEncoder};
 use crate::wire::{
-    BlockIndexEntry, SspHeader, ValueType, FLAG_HAS_FOOTER_INDEX, FLAG_MULTI_CHANNEL,
+    BlockIndexEntry, BlockMeta, SspHeader, ValueType, FLAG_HAS_FOOTER_INDEX, FLAG_MULTI_CHANNEL,
     MAX_BLOCK_SAMPLES, MAX_CHANNELS, MIN_BLOCK_SAMPLES, SSP1_HEADER_LEN, SSP1_VERSION,
 };
 
@@ -88,19 +88,20 @@ impl BlockWriter {
     /// Creates a new `f64` `SSP1` archive writer with `channel_count >= 1` and
     /// `block_samples in 64..=65536`.
     pub fn new_f64(channel_count: u32, block_samples: u32) -> Result<Self, SeriesError> {
-        Self::new_inner(ValueType::F64, channel_count, block_samples)
+        Self::new_inner(ValueType::F64, channel_count, block_samples, 0)
     }
 
     /// Creates a new `f32` `SSP1` archive writer with `channel_count >= 1` and
     /// `block_samples in 64..=65536`.
     pub fn new_f32(channel_count: u32, block_samples: u32) -> Result<Self, SeriesError> {
-        Self::new_inner(ValueType::F32, channel_count, block_samples)
+        Self::new_inner(ValueType::F32, channel_count, block_samples, 0)
     }
 
     fn new_inner(
         value_type: ValueType,
         channel_count: u32,
         block_samples: u32,
+        expected_samples: usize,
     ) -> Result<Self, SeriesError> {
         if channel_count == 0 || channel_count > MAX_CHANNELS {
             return Err(SeriesError::InvalidChannelCount);
@@ -110,17 +111,29 @@ impl BlockWriter {
         }
         let bs = block_samples as usize;
         let ch = channel_count as usize;
-        let mut payload = Vec::with_capacity(SSP1_HEADER_LEN + bs * 4);
+        // Pre-size payload and block directory when caller provides total sample count.
+        let est_bytes = if expected_samples > 0 {
+            let per_sample_est = 1usize.saturating_add(ch.saturating_mul(2));
+            SSP1_HEADER_LEN.saturating_add(expected_samples.saturating_mul(per_sample_est))
+        } else {
+            SSP1_HEADER_LEN + bs * 4
+        };
+        let est_blocks = if expected_samples > 0 {
+            expected_samples.div_ceil(bs)
+        } else {
+            0
+        };
+        let mut payload = Vec::with_capacity(est_bytes);
         // Reserve 40-byte header placeholder filled in `finish()`.
         payload.resize(SSP1_HEADER_LEN, 0);
 
         let buf_f64 = if value_type == ValueType::F64 {
-            (0..ch).map(|_| Vec::with_capacity(bs)).collect()
+            (0..ch).map(|_| Vec::new()).collect()
         } else {
             Vec::new()
         };
         let buf_f32 = if value_type == ValueType::F32 {
-            (0..ch).map(|_| Vec::with_capacity(bs)).collect()
+            (0..ch).map(|_| Vec::new()).collect()
         } else {
             Vec::new()
         };
@@ -130,9 +143,9 @@ impl BlockWriter {
             channel_count,
             block_samples: bs,
             payload,
-            blocks: Vec::new(),
+            blocks: Vec::with_capacity(est_blocks),
             total_samples: 0,
-            buf_ts: Vec::with_capacity(bs),
+            buf_ts: Vec::new(),
             buf_f64,
             buf_f32,
             bit_scratch: VecBitWriter::with_capacity(bs * 4),
@@ -265,6 +278,11 @@ impl BlockWriter {
         }
 
         let index_offset = u64::try_from(self.payload.len()).map_err(|_| SeriesError::Overflow)?;
+        if let Some(entry_len) = SspHeader::directory_entry_len(self.channel_count) {
+            if let Some(dir_bytes) = (entry_len as usize).checked_mul(self.blocks.len()) {
+                self.payload.reserve(dir_bytes);
+            }
+        }
         for entry in &self.blocks {
             entry.encode_into(&mut self.payload);
         }
@@ -299,7 +317,6 @@ impl BlockWriter {
         let n = self.buf_ts.len();
         match self.value_type {
             ValueType::F64 => {
-                // Temporarily swap buffers out to avoid borrow conflict with `self`.
                 let ts = core::mem::take(&mut self.buf_ts);
                 let chs = core::mem::take(&mut self.buf_f64);
                 let slices: Vec<&[f64]> = chs.iter().map(Vec::as_slice).collect();
@@ -527,7 +544,12 @@ pub fn pack_f64(
     block_samples: u32,
 ) -> Result<Vec<u8>, SeriesError> {
     let channel_count = u32::try_from(channels.len()).map_err(|_| SeriesError::InvalidChannelCount)?;
-    let mut writer = BlockWriter::new_f64(channel_count, block_samples)?;
+    let mut writer = BlockWriter::new_inner(
+        ValueType::F64,
+        channel_count,
+        block_samples,
+        timestamps.len(),
+    )?;
     writer.push_columns_f64(timestamps, channels)?;
     writer.finish()
 }
@@ -539,7 +561,12 @@ pub fn pack_f32(
     block_samples: u32,
 ) -> Result<Vec<u8>, SeriesError> {
     let channel_count = u32::try_from(channels.len()).map_err(|_| SeriesError::InvalidChannelCount)?;
-    let mut writer = BlockWriter::new_f32(channel_count, block_samples)?;
+    let mut writer = BlockWriter::new_inner(
+        ValueType::F32,
+        channel_count,
+        block_samples,
+        timestamps.len(),
+    )?;
     writer.push_columns_f32(timestamps, channels)?;
     writer.finish()
 }
@@ -548,138 +575,34 @@ pub fn pack_f32(
 pub struct BlockReader;
 
 impl BlockReader {
-    /// Decodes a single `f64` block payload into timestamps and all channels.
+    /// Decodes a single `f64` block payload into freshly allocated timestamps and channel vectors.
     pub fn decode_block_f64(
         block_bytes: &[u8],
         channel_count: u32,
     ) -> Result<DecodedSeriesF64, SeriesError> {
-        let (sample_count, timestamps, mut pos) = decode_block_timestamps(block_bytes)?;
-        let n = sample_count as usize;
         let ch_count = channel_count as usize;
-        let mut channels = Vec::with_capacity(ch_count);
-
-        for _ in 0..ch_count {
-            if block_bytes.len().saturating_sub(pos) < 12 {
-                return Err(SeriesError::UnexpectedEof);
-            }
-            let first_bits = u64::from_le_bytes([
-                block_bytes[pos],
-                block_bytes[pos + 1],
-                block_bytes[pos + 2],
-                block_bytes[pos + 3],
-                block_bytes[pos + 4],
-                block_bytes[pos + 5],
-                block_bytes[pos + 6],
-                block_bytes[pos + 7],
-            ]);
-            pos += 8;
-            let bit_len = u32::from_le_bytes([
-                block_bytes[pos],
-                block_bytes[pos + 1],
-                block_bytes[pos + 2],
-                block_bytes[pos + 3],
-            ]);
-            pos += 4;
-            let byte_len = (bit_len as usize).div_ceil(8);
-            let end = pos.checked_add(byte_len).ok_or(SeriesError::Overflow)?;
-            if end > block_bytes.len() {
-                return Err(SeriesError::UnexpectedEof);
-            }
-            let mut vals = Vec::with_capacity(n);
-            vals.push(f64::from_bits(first_bits));
-            if n > 1 {
-                let mut reader =
-                    SliceBitReader::with_bit_len(&block_bytes[pos..end], bit_len as u64)?;
-                let mut state = DeXorValueStateF64::new();
-                state.init_first(first_bits);
-                for _ in 1..n {
-                    vals.push(state.decode_next(&mut reader)?);
-                }
-                if reader.bits_remaining() != 0 {
-                    return Err(SeriesError::CorruptedStream(
-                        "trailing bits in F64 channel payload",
-                    ));
-                }
-            } else if bit_len != 0 {
-                return Err(SeriesError::CorruptedStream(
-                    "non-zero channel bits for single-sample block",
-                ));
-            }
-            pos = end;
-            channels.push(vals);
-        }
-
-        if pos != block_bytes.len() {
-            return Err(SeriesError::CorruptedStream("trailing bytes in block payload"));
-        }
-
+        let sample_hint = peek_block_sample_count(block_bytes)?;
+        let mut timestamps = Vec::with_capacity(sample_hint);
+        let mut channels: Vec<Vec<f64>> =
+            (0..ch_count).map(|_| Vec::with_capacity(sample_hint)).collect();
+        decode_block_f64_into(block_bytes, channel_count, &mut timestamps, &mut channels)?;
         Ok(DecodedSeriesF64 {
             timestamps,
             channels,
         })
     }
 
-    /// Decodes a single `f32` block payload into timestamps and all channels.
+    /// Decodes a single `f32` block payload into freshly allocated timestamps and channel vectors.
     pub fn decode_block_f32(
         block_bytes: &[u8],
         channel_count: u32,
     ) -> Result<DecodedSeriesF32, SeriesError> {
-        let (sample_count, timestamps, mut pos) = decode_block_timestamps(block_bytes)?;
-        let n = sample_count as usize;
         let ch_count = channel_count as usize;
-        let mut channels = Vec::with_capacity(ch_count);
-
-        for _ in 0..ch_count {
-            if block_bytes.len().saturating_sub(pos) < 8 {
-                return Err(SeriesError::UnexpectedEof);
-            }
-            let first_bits = u32::from_le_bytes([
-                block_bytes[pos],
-                block_bytes[pos + 1],
-                block_bytes[pos + 2],
-                block_bytes[pos + 3],
-            ]);
-            pos += 4;
-            let bit_len = u32::from_le_bytes([
-                block_bytes[pos],
-                block_bytes[pos + 1],
-                block_bytes[pos + 2],
-                block_bytes[pos + 3],
-            ]);
-            pos += 4;
-            let byte_len = (bit_len as usize).div_ceil(8);
-            let end = pos.checked_add(byte_len).ok_or(SeriesError::Overflow)?;
-            if end > block_bytes.len() {
-                return Err(SeriesError::UnexpectedEof);
-            }
-            let mut vals = Vec::with_capacity(n);
-            vals.push(f32::from_bits(first_bits));
-            if n > 1 {
-                let mut reader =
-                    SliceBitReader::with_bit_len(&block_bytes[pos..end], bit_len as u64)?;
-                let mut state = DeXorValueStateF32::new();
-                state.init_first(first_bits);
-                for _ in 1..n {
-                    vals.push(state.decode_next(&mut reader)?);
-                }
-                if reader.bits_remaining() != 0 {
-                    return Err(SeriesError::CorruptedStream(
-                        "trailing bits in F32 channel payload",
-                    ));
-                }
-            } else if bit_len != 0 {
-                return Err(SeriesError::CorruptedStream(
-                    "non-zero channel bits for single-sample block",
-                ));
-            }
-            pos = end;
-            channels.push(vals);
-        }
-
-        if pos != block_bytes.len() {
-            return Err(SeriesError::CorruptedStream("trailing bytes in block payload"));
-        }
-
+        let sample_hint = peek_block_sample_count(block_bytes)?;
+        let mut timestamps = Vec::with_capacity(sample_hint);
+        let mut channels: Vec<Vec<f32>> =
+            (0..ch_count).map(|_| Vec::with_capacity(sample_hint)).collect();
+        decode_block_f32_into(block_bytes, channel_count, &mut timestamps, &mut channels)?;
         Ok(DecodedSeriesF32 {
             timestamps,
             channels,
@@ -695,113 +618,43 @@ impl BlockReader {
         channel_count: u32,
         channel: usize,
     ) -> Result<(Vec<i64>, Vec<f64>), SeriesError> {
-        if channel >= channel_count as usize {
-            return Err(SeriesError::InvalidChannelCount);
-        }
-        let (sample_count, timestamps, mut pos) = decode_block_timestamps(block_bytes)?;
-        let n = sample_count as usize;
-        let first_width = value_type.byte_width();
-        let mut out_vals = Vec::new();
-
-        for ch_idx in 0..(channel_count as usize) {
-            let hdr_bytes = first_width + 4;
-            if block_bytes.len().saturating_sub(pos) < hdr_bytes {
-                return Err(SeriesError::UnexpectedEof);
-            }
-            let first_pos = pos;
-            pos += first_width;
-            let bit_len = u32::from_le_bytes([
-                block_bytes[pos],
-                block_bytes[pos + 1],
-                block_bytes[pos + 2],
-                block_bytes[pos + 3],
-            ]);
-            pos += 4;
-            let byte_len = (bit_len as usize).div_ceil(8);
-            let end = pos.checked_add(byte_len).ok_or(SeriesError::Overflow)?;
-            if end > block_bytes.len() {
-                return Err(SeriesError::UnexpectedEof);
-            }
-
-            if ch_idx == channel {
-                out_vals.reserve_exact(n);
-                match value_type {
-                    ValueType::F64 => {
-                        let first_bits = u64::from_le_bytes([
-                            block_bytes[first_pos],
-                            block_bytes[first_pos + 1],
-                            block_bytes[first_pos + 2],
-                            block_bytes[first_pos + 3],
-                            block_bytes[first_pos + 4],
-                            block_bytes[first_pos + 5],
-                            block_bytes[first_pos + 6],
-                            block_bytes[first_pos + 7],
-                        ]);
-                        out_vals.push(f64::from_bits(first_bits));
-                        if n > 1 {
-                            let mut reader = SliceBitReader::with_bit_len(
-                                &block_bytes[pos..end],
-                                bit_len as u64,
-                            )?;
-                            let mut state = DeXorValueStateF64::new();
-                            state.init_first(first_bits);
-                            for _ in 1..n {
-                                out_vals.push(state.decode_next(&mut reader)?);
-                            }
-                            if reader.bits_remaining() != 0 {
-                                return Err(SeriesError::CorruptedStream(
-                                    "trailing bits in F64 channel payload",
-                                ));
-                            }
-                        } else if bit_len != 0 {
-                            return Err(SeriesError::CorruptedStream(
-                                "non-zero channel bits for single-sample block",
-                            ));
-                        }
-                    }
-                    ValueType::F32 => {
-                        let first_bits = u32::from_le_bytes([
-                            block_bytes[first_pos],
-                            block_bytes[first_pos + 1],
-                            block_bytes[first_pos + 2],
-                            block_bytes[first_pos + 3],
-                        ]);
-                        out_vals.push(f32::from_bits(first_bits) as f64);
-                        if n > 1 {
-                            let mut reader = SliceBitReader::with_bit_len(
-                                &block_bytes[pos..end],
-                                bit_len as u64,
-                            )?;
-                            let mut state = DeXorValueStateF32::new();
-                            state.init_first(first_bits);
-                            for _ in 1..n {
-                                out_vals.push(state.decode_next(&mut reader)? as f64);
-                            }
-                            if reader.bits_remaining() != 0 {
-                                return Err(SeriesError::CorruptedStream(
-                                    "trailing bits in F32 channel payload",
-                                ));
-                            }
-                        } else if bit_len != 0 {
-                            return Err(SeriesError::CorruptedStream(
-                                "non-zero channel bits for single-sample block",
-                            ));
-                        }
-                    }
-                }
-            }
-            pos = end;
-        }
-
-        if pos != block_bytes.len() {
-            return Err(SeriesError::CorruptedStream("trailing bytes in block payload"));
-        }
-
-        Ok((timestamps, out_vals))
+        let sample_hint = peek_block_sample_count(block_bytes)?;
+        let mut timestamps = Vec::with_capacity(sample_hint);
+        let mut values = Vec::with_capacity(sample_hint);
+        decode_block_channel_as_f64_into(
+            block_bytes,
+            value_type,
+            channel_count,
+            channel,
+            &mut timestamps,
+            &mut values,
+        )?;
+        Ok((timestamps, values))
     }
 }
 
-fn decode_block_timestamps(block_bytes: &[u8]) -> Result<(u32, Vec<i64>, usize), SeriesError> {
+#[inline]
+fn peek_block_sample_count(block_bytes: &[u8]) -> Result<usize, SeriesError> {
+    if block_bytes.len() < MIN_BLOCK_PAYLOAD_HEADER {
+        return Err(SeriesError::UnexpectedEof);
+    }
+    let sample_count = u32::from_le_bytes([
+        block_bytes[0],
+        block_bytes[1],
+        block_bytes[2],
+        block_bytes[3],
+    ]);
+    if sample_count == 0 || sample_count > MAX_BLOCK_SAMPLES {
+        return Err(SeriesError::CorruptedStream("invalid block sample_count"));
+    }
+    Ok(sample_count as usize)
+}
+
+/// Zero-copy fast timestamp decoder appending directly into `out_ts`.
+fn decode_block_timestamps_into(
+    block_bytes: &[u8],
+    out_ts: &mut Vec<i64>,
+) -> Result<(u32, usize), SeriesError> {
     if block_bytes.len() < MIN_BLOCK_PAYLOAD_HEADER {
         return Err(SeriesError::UnexpectedEof);
     }
@@ -840,7 +693,8 @@ fn decode_block_timestamps(block_bytes: &[u8]) -> Result<(u32, Vec<i64>, usize),
         block_bytes[22],
         block_bytes[23],
     ]);
-    let ts_byte_len = (ts_bit_len as usize).div_ceil(8);
+    let ts_byte_len =
+        usize::try_from((ts_bit_len as u64).div_ceil(8)).map_err(|_| SeriesError::Overflow)?;
     let ts_end = MIN_BLOCK_PAYLOAD_HEADER
         .checked_add(ts_byte_len)
         .ok_or(SeriesError::Overflow)?;
@@ -849,19 +703,23 @@ fn decode_block_timestamps(block_bytes: &[u8]) -> Result<(u32, Vec<i64>, usize),
     }
 
     let n = sample_count as usize;
-    let mut timestamps = Vec::with_capacity(n);
-    timestamps.push(t0);
+    out_ts.reserve(n);
+    out_ts.push(t0);
     if n >= 2 {
-        timestamps.push(t0.wrapping_add(dt0));
+        out_ts.push(t0.wrapping_add(dt0));
     }
     if n > 2 {
         let mut reader = SliceBitReader::with_bit_len(
             &block_bytes[MIN_BLOCK_PAYLOAD_HEADER..ts_end],
             ts_bit_len as u64,
         )?;
-        let mut ts_dec = TimestampDecoder::from_block_header(t0, dt0, 2);
+        let mut prev_ts = t0.wrapping_add(dt0);
+        let mut prev_delta = dt0;
         for _ in 2..n {
-            timestamps.push(ts_dec.next_block_ts(&mut reader)?);
+            let dod = decode_dod_fast(&mut reader)?;
+            prev_delta = prev_delta.wrapping_add(dod);
+            prev_ts = prev_ts.wrapping_add(prev_delta);
+            out_ts.push(prev_ts);
         }
         if reader.bits_remaining() != 0 {
             return Err(SeriesError::CorruptedStream(
@@ -874,24 +732,267 @@ fn decode_block_timestamps(block_bytes: &[u8]) -> Result<(u32, Vec<i64>, usize),
         ));
     }
 
-    Ok((sample_count, timestamps, ts_end))
+    Ok((sample_count, ts_end))
 }
 
-/// Read-only view over a seekable `SSP1` archive slice.
+/// Zero-copy `f64` block decoder appending directly into caller's `out_ts` and `out_channels`.
+fn decode_block_f64_into(
+    block_bytes: &[u8],
+    channel_count: u32,
+    out_ts: &mut Vec<i64>,
+    out_channels: &mut [Vec<f64>],
+) -> Result<u32, SeriesError> {
+    let ch_count = channel_count as usize;
+    if out_channels.len() != ch_count {
+        return Err(SeriesError::InvalidChannelCount);
+    }
+    let (sample_count, mut pos) = decode_block_timestamps_into(block_bytes, out_ts)?;
+    let n = sample_count as usize;
+
+    for ch_out in out_channels.iter_mut() {
+        if block_bytes.len().saturating_sub(pos) < 12 {
+            return Err(SeriesError::UnexpectedEof);
+        }
+        let first_bits = u64::from_le_bytes([
+            block_bytes[pos],
+            block_bytes[pos + 1],
+            block_bytes[pos + 2],
+            block_bytes[pos + 3],
+            block_bytes[pos + 4],
+            block_bytes[pos + 5],
+            block_bytes[pos + 6],
+            block_bytes[pos + 7],
+        ]);
+        pos += 8;
+        let bit_len = u32::from_le_bytes([
+            block_bytes[pos],
+            block_bytes[pos + 1],
+            block_bytes[pos + 2],
+            block_bytes[pos + 3],
+        ]);
+        pos += 4;
+        let byte_len =
+            usize::try_from((bit_len as u64).div_ceil(8)).map_err(|_| SeriesError::Overflow)?;
+        let end = pos.checked_add(byte_len).ok_or(SeriesError::Overflow)?;
+        if end > block_bytes.len() {
+            return Err(SeriesError::UnexpectedEof);
+        }
+
+        ch_out.reserve(n);
+        if n > 1 {
+            let mut reader = SliceBitReader::with_bit_len(&block_bytes[pos..end], bit_len as u64)?;
+            DeXorValueStateF64::decode_block_into(first_bits, n, &mut reader, ch_out)?;
+            if reader.bits_remaining() != 0 {
+                return Err(SeriesError::CorruptedStream(
+                    "trailing bits in F64 channel payload",
+                ));
+            }
+        } else {
+            if bit_len != 0 {
+                return Err(SeriesError::CorruptedStream(
+                    "non-zero channel bits for single-sample block",
+                ));
+            }
+            ch_out.push(f64::from_bits(first_bits));
+        }
+        pos = end;
+    }
+
+    if pos != block_bytes.len() {
+        return Err(SeriesError::CorruptedStream("trailing bytes in block payload"));
+    }
+    Ok(sample_count)
+}
+
+/// Zero-copy `f32` block decoder appending directly into caller's `out_ts` and `out_channels`.
+fn decode_block_f32_into(
+    block_bytes: &[u8],
+    channel_count: u32,
+    out_ts: &mut Vec<i64>,
+    out_channels: &mut [Vec<f32>],
+) -> Result<u32, SeriesError> {
+    let ch_count = channel_count as usize;
+    if out_channels.len() != ch_count {
+        return Err(SeriesError::InvalidChannelCount);
+    }
+    let (sample_count, mut pos) = decode_block_timestamps_into(block_bytes, out_ts)?;
+    let n = sample_count as usize;
+
+    for ch_out in out_channels.iter_mut() {
+        if block_bytes.len().saturating_sub(pos) < 8 {
+            return Err(SeriesError::UnexpectedEof);
+        }
+        let first_bits = u32::from_le_bytes([
+            block_bytes[pos],
+            block_bytes[pos + 1],
+            block_bytes[pos + 2],
+            block_bytes[pos + 3],
+        ]);
+        pos += 4;
+        let bit_len = u32::from_le_bytes([
+            block_bytes[pos],
+            block_bytes[pos + 1],
+            block_bytes[pos + 2],
+            block_bytes[pos + 3],
+        ]);
+        pos += 4;
+        let byte_len =
+            usize::try_from((bit_len as u64).div_ceil(8)).map_err(|_| SeriesError::Overflow)?;
+        let end = pos.checked_add(byte_len).ok_or(SeriesError::Overflow)?;
+        if end > block_bytes.len() {
+            return Err(SeriesError::UnexpectedEof);
+        }
+
+        ch_out.reserve(n);
+        if n > 1 {
+            let mut reader = SliceBitReader::with_bit_len(&block_bytes[pos..end], bit_len as u64)?;
+            DeXorValueStateF32::decode_block_into(first_bits, n, &mut reader, ch_out)?;
+            if reader.bits_remaining() != 0 {
+                return Err(SeriesError::CorruptedStream(
+                    "trailing bits in F32 channel payload",
+                ));
+            }
+        } else {
+            if bit_len != 0 {
+                return Err(SeriesError::CorruptedStream(
+                    "non-zero channel bits for single-sample block",
+                ));
+            }
+            ch_out.push(f32::from_bits(first_bits));
+        }
+        pos = end;
+    }
+
+    if pos != block_bytes.len() {
+        return Err(SeriesError::CorruptedStream("trailing bytes in block payload"));
+    }
+    Ok(sample_count)
+}
+
+/// Zero-copy single-channel block decoder appending directly into `out_ts` and `out_vals`.
+fn decode_block_channel_as_f64_into(
+    block_bytes: &[u8],
+    value_type: ValueType,
+    channel_count: u32,
+    channel: usize,
+    out_ts: &mut Vec<i64>,
+    out_vals: &mut Vec<f64>,
+) -> Result<u32, SeriesError> {
+    if channel >= channel_count as usize {
+        return Err(SeriesError::InvalidChannelCount);
+    }
+    let (sample_count, mut pos) = decode_block_timestamps_into(block_bytes, out_ts)?;
+    let n = sample_count as usize;
+    let first_width = value_type.byte_width();
+
+    for ch_idx in 0..(channel_count as usize) {
+        let hdr_bytes = first_width + 4;
+        if block_bytes.len().saturating_sub(pos) < hdr_bytes {
+            return Err(SeriesError::UnexpectedEof);
+        }
+        let first_pos = pos;
+        pos += first_width;
+        let bit_len = u32::from_le_bytes([
+            block_bytes[pos],
+            block_bytes[pos + 1],
+            block_bytes[pos + 2],
+            block_bytes[pos + 3],
+        ]);
+        pos += 4;
+        let byte_len =
+            usize::try_from((bit_len as u64).div_ceil(8)).map_err(|_| SeriesError::Overflow)?;
+        let end = pos.checked_add(byte_len).ok_or(SeriesError::Overflow)?;
+        if end > block_bytes.len() {
+            return Err(SeriesError::UnexpectedEof);
+        }
+
+        if ch_idx == channel {
+            out_vals.reserve(n);
+            match value_type {
+                ValueType::F64 => {
+                    let first_bits = u64::from_le_bytes([
+                        block_bytes[first_pos],
+                        block_bytes[first_pos + 1],
+                        block_bytes[first_pos + 2],
+                        block_bytes[first_pos + 3],
+                        block_bytes[first_pos + 4],
+                        block_bytes[first_pos + 5],
+                        block_bytes[first_pos + 6],
+                        block_bytes[first_pos + 7],
+                    ]);
+                    if n > 1 {
+                        let mut reader =
+                            SliceBitReader::with_bit_len(&block_bytes[pos..end], bit_len as u64)?;
+                        DeXorValueStateF64::decode_block_into(first_bits, n, &mut reader, out_vals)?;
+                        if reader.bits_remaining() != 0 {
+                            return Err(SeriesError::CorruptedStream(
+                                "trailing bits in F64 channel payload",
+                            ));
+                        }
+                    } else {
+                        if bit_len != 0 {
+                            return Err(SeriesError::CorruptedStream(
+                                "non-zero channel bits for single-sample block",
+                            ));
+                        }
+                        out_vals.push(f64::from_bits(first_bits));
+                    }
+                }
+                ValueType::F32 => {
+                    let first_bits = u32::from_le_bytes([
+                        block_bytes[first_pos],
+                        block_bytes[first_pos + 1],
+                        block_bytes[first_pos + 2],
+                        block_bytes[first_pos + 3],
+                    ]);
+                    if n > 1 {
+                        let mut tmp = Vec::with_capacity(n);
+                        let mut reader =
+                            SliceBitReader::with_bit_len(&block_bytes[pos..end], bit_len as u64)?;
+                        DeXorValueStateF32::decode_block_into(first_bits, n, &mut reader, &mut tmp)?;
+                        if reader.bits_remaining() != 0 {
+                            return Err(SeriesError::CorruptedStream(
+                                "trailing bits in F32 channel payload",
+                            ));
+                        }
+                        out_vals.extend(tmp.into_iter().map(f64::from));
+                    } else {
+                        if bit_len != 0 {
+                            return Err(SeriesError::CorruptedStream(
+                                "non-zero channel bits for single-sample block",
+                            ));
+                        }
+                        out_vals.push(f32::from_bits(first_bits) as f64);
+                    }
+                }
+            }
+        }
+        pos = end;
+    }
+
+    if pos != block_bytes.len() {
+        return Err(SeriesError::CorruptedStream("trailing bytes in block payload"));
+    }
+    Ok(sample_count)
+}
+
+/// Read-only view over a seekable `SSP1` archive slice using a flat zero-per-block-alloc
+/// Block Directory (`Vec<BlockMeta>`).
 #[derive(Debug, Clone)]
 pub struct SspArchive<'a> {
     data: &'a [u8],
     header: SspHeader,
-    blocks: Vec<BlockIndexEntry>,
+    blocks: Vec<BlockMeta>,
+    entry_len: usize,
     monotonic: bool,
 }
 
 impl<'a> SspArchive<'a> {
     /// Opens and validates the 40-byte `SSP1` header and Block Directory footer.
     ///
-    /// Runs in `O(B)` over the directory (without decompressing any block payloads),
-    /// validating CRC-32C of the header, exact index size, monotonic non-overlapping
-    /// block offsets, and total sample count consistency.
+    /// Uses a single flat `Vec<BlockMeta>` allocation (zero per-block heap allocations),
+    /// validating header CRC-32C, exact index size, monotonic non-overlapping block offsets,
+    /// minimum block payload bounds, and total sample count consistency.
     pub fn open(data: &'a [u8]) -> Result<Self, SeriesError> {
         let header = SspHeader::decode(data)?;
         if (header.flags & FLAG_HAS_FOOTER_INDEX) == 0 {
@@ -911,9 +1012,9 @@ impl<'a> SspArchive<'a> {
             ));
         }
 
-        let entry_len = SspHeader::directory_entry_len(header.channel_count)
+        let entry_len_u64 = SspHeader::directory_entry_len(header.channel_count)
             .ok_or(SeriesError::Overflow)?;
-        let expected_index_len = entry_len
+        let expected_index_len = entry_len_u64
             .checked_mul(header.block_count as u64)
             .ok_or(SeriesError::Overflow)?;
         if expected_index_len != header.index_byte_len as u64 {
@@ -921,6 +1022,7 @@ impl<'a> SspArchive<'a> {
                 "index_byte_len does not match block_count * entry_size",
             ));
         }
+        let entry_len = usize::try_from(entry_len_u64).map_err(|_| SeriesError::Overflow)?;
 
         let per_ch_min = (header.value_type.byte_width() as u64) + 4;
         let min_block_bytes = (MIN_BLOCK_PAYLOAD_HEADER as u64)
@@ -931,16 +1033,17 @@ impl<'a> SspArchive<'a> {
             )
             .ok_or(SeriesError::Overflow)?;
 
-        let mut cursor = &data[(header.index_offset as usize)..];
+        let index_start = usize::try_from(header.index_offset).map_err(|_| SeriesError::Overflow)?;
+        let dir_slice = &data[index_start..];
         let mut blocks = Vec::with_capacity(header.block_count as usize);
         let mut expected_min_offset = SSP1_HEADER_LEN as u64;
         let mut sample_sum = 0u64;
         let mut monotonic = true;
         let mut prev_t_last: Option<i64> = None;
 
-        for _ in 0..header.block_count {
-            let (entry, rest) = BlockIndexEntry::decode_from(cursor, header.channel_count)?;
-            cursor = rest;
+        for b in 0..(header.block_count as usize) {
+            let off = b * entry_len;
+            let entry = BlockMeta::decode_from_entry(&dir_slice[off..off + entry_len])?;
 
             if entry.sample_count == 0 || entry.sample_count > MAX_BLOCK_SAMPLES {
                 return Err(SeriesError::CorruptedStream("invalid block sample_count"));
@@ -992,6 +1095,7 @@ impl<'a> SspArchive<'a> {
             data,
             header,
             blocks,
+            entry_len,
             monotonic,
         })
     }
@@ -1002,10 +1106,58 @@ impl<'a> SspArchive<'a> {
         &self.header
     }
 
-    /// Returns the parsed Block Directory entries.
+    /// Returns the flat zero-overhead per-block directory metadata slice.
     #[inline]
-    pub fn blocks(&self) -> &[BlockIndexEntry] {
+    pub fn block_metas(&self) -> &[BlockMeta] {
         &self.blocks
+    }
+
+    /// Reads `(v_min, v_max)` for `(block_idx, channel)` directly from the archive footer slice
+    /// without allocating.
+    #[inline]
+    pub fn block_channel_minmax(&self, block_idx: usize, channel: usize) -> Option<(f64, f64)> {
+        if block_idx >= self.blocks.len() || channel >= self.header.channel_count as usize {
+            return None;
+        }
+        let base = (self.header.index_offset as usize)
+            + block_idx * self.entry_len
+            + 32
+            + channel * 16;
+        let s = &self.data[base..base + 16];
+        let vmin = f64::from_bits(u64::from_le_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]));
+        let vmax = f64::from_bits(u64::from_le_bytes([
+            s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15],
+        ]));
+        Some((vmin, vmax))
+    }
+
+    /// Materializes full [`BlockIndexEntry`] records (including per-channel `(v_min, v_max)`).
+    ///
+    /// Prefer [`Self::block_metas`] + [`Self::block_channel_minmax`] on allocation-sensitive paths.
+    pub fn blocks(&self) -> Vec<BlockIndexEntry> {
+        let ch_count = self.header.channel_count as usize;
+        let mut out = Vec::with_capacity(self.blocks.len());
+        for (idx, meta) in self.blocks.iter().enumerate() {
+            let mut channel_minmax = Vec::with_capacity(ch_count);
+            for c in 0..ch_count {
+                channel_minmax.push(
+                    self.block_channel_minmax(idx, c)
+                        .unwrap_or((f64::NAN, f64::NAN)),
+                );
+            }
+            out.push(BlockIndexEntry {
+                t_first_ms: meta.t_first_ms,
+                t_last_ms: meta.t_last_ms,
+                byte_offset: meta.byte_offset,
+                byte_len: meta.byte_len,
+                sample_count: meta.sample_count,
+                channel_minmax,
+                block_crc32: meta.block_crc32,
+            });
+        }
+        out
     }
 
     /// Returns `true` if block time ranges are monotonically non-decreasing (enabling `O(log B)` seeking).
@@ -1016,20 +1168,45 @@ impl<'a> SspArchive<'a> {
 
     /// Verifies CRC-32C and full decodability of every block in the archive.
     pub fn verify(&self) -> Result<(), SeriesError> {
-        for (idx, entry) in self.blocks.iter().enumerate() {
-            let block_bytes = self.verified_block_slice(idx)?;
-            match self.header.value_type {
-                ValueType::F64 => {
-                    let dec = BlockReader::decode_block_f64(block_bytes, self.header.channel_count)?;
-                    if dec.timestamps.len() != entry.sample_count as usize {
+        let ch_count = self.header.channel_count as usize;
+        let mut ts_scratch = Vec::new();
+        match self.header.value_type {
+            ValueType::F64 => {
+                let mut ch_scratch: Vec<Vec<f64>> = (0..ch_count).map(|_| Vec::new()).collect();
+                for (idx, entry) in self.blocks.iter().enumerate() {
+                    let block_bytes = self.verified_block_slice(idx)?;
+                    ts_scratch.clear();
+                    for c in &mut ch_scratch {
+                        c.clear();
+                    }
+                    let count = decode_block_f64_into(
+                        block_bytes,
+                        self.header.channel_count,
+                        &mut ts_scratch,
+                        &mut ch_scratch,
+                    )?;
+                    if count != entry.sample_count {
                         return Err(SeriesError::CorruptedStream(
                             "decoded sample count mismatch",
                         ));
                     }
                 }
-                ValueType::F32 => {
-                    let dec = BlockReader::decode_block_f32(block_bytes, self.header.channel_count)?;
-                    if dec.timestamps.len() != entry.sample_count as usize {
+            }
+            ValueType::F32 => {
+                let mut ch_scratch: Vec<Vec<f32>> = (0..ch_count).map(|_| Vec::new()).collect();
+                for (idx, entry) in self.blocks.iter().enumerate() {
+                    let block_bytes = self.verified_block_slice(idx)?;
+                    ts_scratch.clear();
+                    for c in &mut ch_scratch {
+                        c.clear();
+                    }
+                    let count = decode_block_f32_into(
+                        block_bytes,
+                        self.header.channel_count,
+                        &mut ts_scratch,
+                        &mut ch_scratch,
+                    )?;
+                    if count != entry.sample_count {
                         return Err(SeriesError::CorruptedStream(
                             "decoded sample count mismatch",
                         ));
@@ -1064,7 +1241,6 @@ impl<'a> SspArchive<'a> {
             }
             let sample_count = u32::from_le_bytes([block[0], block[1], block[2], block[3]]);
             let ts_bit_len = u32::from_le_bytes([block[20], block[21], block[22], block[23]]);
-            // Count t0 (64b) + dt0 (64b if n >= 2) + DoD payload bits.
             let ts_add = (if sample_count >= 2 { 128u64 } else { 64u64 })
                 .checked_add(ts_bit_len as u64)
                 .ok_or(SeriesError::Overflow)?;
@@ -1118,26 +1294,33 @@ impl<'a> SspArchive<'a> {
         })
     }
 
-    /// Decodes the entire archive as `f64` (fails with `InvalidValueType` if archive is `F32`).
+    /// Safe upper bound for pre-allocating sample vectors: every sample occupies at least 1 bit
+    /// on the wire, so `total_samples.min(data.len() * 8)` eliminates reallocation cascades on
+    /// valid archives while remaining strictly bounded against adversarial headers.
+    #[inline]
+    fn safe_sample_cap(&self, requested: u64) -> usize {
+        let max_from_wire = (self.data.len() as u64).saturating_mul(8);
+        usize::try_from(requested.min(max_from_wire)).unwrap_or(0)
+    }
+
+    /// Decodes the entire archive as `f64` directly into output vectors (zero per-block copies).
     pub fn decode_all_f64(&self) -> Result<DecodedSeriesF64, SeriesError> {
         if self.header.value_type != ValueType::F64 {
             return Err(SeriesError::InvalidValueType(self.header.value_type as u8));
         }
-        // Cap pre-CRC initial capacity so unverified adversarial archives cannot trigger OOM.
-        let init_cap = usize::try_from(self.header.total_samples.min(65_536))
-            .unwrap_or(65_536)
-            .min(65_536);
+        let cap = self.safe_sample_cap(self.header.total_samples);
         let ch_count = self.header.channel_count as usize;
-        let mut timestamps = Vec::with_capacity(init_cap);
-        let mut channels: Vec<Vec<f64>> = (0..ch_count).map(|_| Vec::with_capacity(init_cap)).collect();
+        let mut timestamps = Vec::with_capacity(cap);
+        let mut channels: Vec<Vec<f64>> = (0..ch_count).map(|_| Vec::with_capacity(cap)).collect();
 
         for idx in 0..self.blocks.len() {
             let block_bytes = self.verified_block_slice(idx)?;
-            let dec = BlockReader::decode_block_f64(block_bytes, self.header.channel_count)?;
-            timestamps.extend_from_slice(&dec.timestamps);
-            for (dst, src) in channels.iter_mut().zip(dec.channels.iter()) {
-                dst.extend_from_slice(src);
-            }
+            decode_block_f64_into(
+                block_bytes,
+                self.header.channel_count,
+                &mut timestamps,
+                &mut channels,
+            )?;
         }
 
         Ok(DecodedSeriesF64 {
@@ -1146,25 +1329,24 @@ impl<'a> SspArchive<'a> {
         })
     }
 
-    /// Decodes the entire archive as `f32` (fails with `InvalidValueType` if archive is `F64`).
+    /// Decodes the entire archive as `f32` directly into output vectors (zero per-block copies).
     pub fn decode_all_f32(&self) -> Result<DecodedSeriesF32, SeriesError> {
         if self.header.value_type != ValueType::F32 {
             return Err(SeriesError::InvalidValueType(self.header.value_type as u8));
         }
-        let init_cap = usize::try_from(self.header.total_samples.min(65_536))
-            .unwrap_or(65_536)
-            .min(65_536);
+        let cap = self.safe_sample_cap(self.header.total_samples);
         let ch_count = self.header.channel_count as usize;
-        let mut timestamps = Vec::with_capacity(init_cap);
-        let mut channels: Vec<Vec<f32>> = (0..ch_count).map(|_| Vec::with_capacity(init_cap)).collect();
+        let mut timestamps = Vec::with_capacity(cap);
+        let mut channels: Vec<Vec<f32>> = (0..ch_count).map(|_| Vec::with_capacity(cap)).collect();
 
         for idx in 0..self.blocks.len() {
             let block_bytes = self.verified_block_slice(idx)?;
-            let dec = BlockReader::decode_block_f32(block_bytes, self.header.channel_count)?;
-            timestamps.extend_from_slice(&dec.timestamps);
-            for (dst, src) in channels.iter_mut().zip(dec.channels.iter()) {
-                dst.extend_from_slice(src);
-            }
+            decode_block_f32_into(
+                block_bytes,
+                self.header.channel_count,
+                &mut timestamps,
+                &mut channels,
+            )?;
         }
 
         Ok(DecodedSeriesF32 {
@@ -1175,7 +1357,8 @@ impl<'a> SspArchive<'a> {
 
     /// Seeks and decodes all `f64` rows with timestamps in inclusive `[t_start_ms, t_end_ms]`.
     ///
-    /// Uses `O(log B)` binary search on monotonic archives so skipped blocks are never decoded.
+    /// Uses `O(log B)` binary search on monotonic archives and decodes interior blocks directly
+    /// into the output vectors without intermediate allocations.
     pub fn decode_range_f64(
         &self,
         t_start_ms: i64,
@@ -1185,32 +1368,54 @@ impl<'a> SspArchive<'a> {
             return Err(SeriesError::InvalidValueType(self.header.value_type as u8));
         }
         let ch_count = self.header.channel_count as usize;
-        let mut timestamps = Vec::new();
-        let mut channels: Vec<Vec<f64>> = (0..ch_count).map(|_| Vec::new()).collect();
-
         if t_start_ms > t_end_ms || self.blocks.is_empty() {
             return Ok(DecodedSeriesF64 {
-                timestamps,
-                channels,
+                timestamps: Vec::new(),
+                channels: (0..ch_count).map(|_| Vec::new()).collect(),
             });
         }
 
-        for idx in self.overlapping_block_indices(t_start_ms, t_end_ms) {
+        let indices = self.overlapping_block_indices(t_start_ms, t_end_ms);
+        let est: u64 = indices
+            .iter()
+            .map(|&i| self.blocks[i].sample_count as u64)
+            .sum();
+        let cap = self.safe_sample_cap(est);
+        let mut timestamps = Vec::with_capacity(cap);
+        let mut channels: Vec<Vec<f64>> = (0..ch_count).map(|_| Vec::with_capacity(cap)).collect();
+        let mut tmp_ts = Vec::new();
+        let mut tmp_ch: Vec<Vec<f64>> = Vec::new();
+
+        for idx in indices {
             let entry = &self.blocks[idx];
             let block_bytes = self.verified_block_slice(idx)?;
-            let dec = BlockReader::decode_block_f64(block_bytes, self.header.channel_count)?;
-
             if entry.t_first_ms >= t_start_ms && entry.t_last_ms <= t_end_ms {
-                timestamps.extend_from_slice(&dec.timestamps);
-                for (dst, src) in channels.iter_mut().zip(dec.channels.iter()) {
-                    dst.extend_from_slice(src);
-                }
+                decode_block_f64_into(
+                    block_bytes,
+                    self.header.channel_count,
+                    &mut timestamps,
+                    &mut channels,
+                )?;
             } else {
-                for (i, &t) in dec.timestamps.iter().enumerate() {
+                if tmp_ch.is_empty() {
+                    tmp_ch = (0..ch_count).map(|_| Vec::new()).collect();
+                } else {
+                    for c in &mut tmp_ch {
+                        c.clear();
+                    }
+                }
+                tmp_ts.clear();
+                decode_block_f64_into(
+                    block_bytes,
+                    self.header.channel_count,
+                    &mut tmp_ts,
+                    &mut tmp_ch,
+                )?;
+                for (i, &t) in tmp_ts.iter().enumerate() {
                     if t >= t_start_ms && t <= t_end_ms {
                         timestamps.push(t);
                         for c in 0..ch_count {
-                            channels[c].push(dec.channels[c][i]);
+                            channels[c].push(tmp_ch[c][i]);
                         }
                     }
                 }
@@ -1233,32 +1438,54 @@ impl<'a> SspArchive<'a> {
             return Err(SeriesError::InvalidValueType(self.header.value_type as u8));
         }
         let ch_count = self.header.channel_count as usize;
-        let mut timestamps = Vec::new();
-        let mut channels: Vec<Vec<f32>> = (0..ch_count).map(|_| Vec::new()).collect();
-
         if t_start_ms > t_end_ms || self.blocks.is_empty() {
             return Ok(DecodedSeriesF32 {
-                timestamps,
-                channels,
+                timestamps: Vec::new(),
+                channels: (0..ch_count).map(|_| Vec::new()).collect(),
             });
         }
 
-        for idx in self.overlapping_block_indices(t_start_ms, t_end_ms) {
+        let indices = self.overlapping_block_indices(t_start_ms, t_end_ms);
+        let est: u64 = indices
+            .iter()
+            .map(|&i| self.blocks[i].sample_count as u64)
+            .sum();
+        let cap = self.safe_sample_cap(est);
+        let mut timestamps = Vec::with_capacity(cap);
+        let mut channels: Vec<Vec<f32>> = (0..ch_count).map(|_| Vec::with_capacity(cap)).collect();
+        let mut tmp_ts = Vec::new();
+        let mut tmp_ch: Vec<Vec<f32>> = Vec::new();
+
+        for idx in indices {
             let entry = &self.blocks[idx];
             let block_bytes = self.verified_block_slice(idx)?;
-            let dec = BlockReader::decode_block_f32(block_bytes, self.header.channel_count)?;
-
             if entry.t_first_ms >= t_start_ms && entry.t_last_ms <= t_end_ms {
-                timestamps.extend_from_slice(&dec.timestamps);
-                for (dst, src) in channels.iter_mut().zip(dec.channels.iter()) {
-                    dst.extend_from_slice(src);
-                }
+                decode_block_f32_into(
+                    block_bytes,
+                    self.header.channel_count,
+                    &mut timestamps,
+                    &mut channels,
+                )?;
             } else {
-                for (i, &t) in dec.timestamps.iter().enumerate() {
+                if tmp_ch.is_empty() {
+                    tmp_ch = (0..ch_count).map(|_| Vec::new()).collect();
+                } else {
+                    for c in &mut tmp_ch {
+                        c.clear();
+                    }
+                }
+                tmp_ts.clear();
+                decode_block_f32_into(
+                    block_bytes,
+                    self.header.channel_count,
+                    &mut tmp_ts,
+                    &mut tmp_ch,
+                )?;
+                for (i, &t) in tmp_ts.iter().enumerate() {
                     if t >= t_start_ms && t <= t_end_ms {
                         timestamps.push(t);
                         for c in 0..ch_count {
-                            channels[c].push(dec.channels[c][i]);
+                            channels[c].push(tmp_ch[c][i]);
                         }
                     }
                 }
@@ -1282,26 +1509,45 @@ impl<'a> SspArchive<'a> {
         if channel >= self.header.channel_count as usize {
             return Err(SeriesError::InvalidChannelCount);
         }
-        let mut timestamps = Vec::new();
-        let mut values = Vec::new();
         if t_start_ms > t_end_ms || self.blocks.is_empty() {
-            return Ok((timestamps, values));
+            return Ok((Vec::new(), Vec::new()));
         }
 
-        for idx in self.overlapping_block_indices(t_start_ms, t_end_ms) {
+        let indices = self.overlapping_block_indices(t_start_ms, t_end_ms);
+        let est: u64 = indices
+            .iter()
+            .map(|&i| self.blocks[i].sample_count as u64)
+            .sum();
+        let cap = self.safe_sample_cap(est);
+        let mut timestamps = Vec::with_capacity(cap);
+        let mut values = Vec::with_capacity(cap);
+        let mut tmp_ts = Vec::new();
+        let mut tmp_vals = Vec::new();
+
+        for idx in indices {
             let entry = &self.blocks[idx];
             let block_bytes = self.verified_block_slice(idx)?;
-            let (ts, vals) = BlockReader::decode_block_channel_as_f64(
-                block_bytes,
-                self.header.value_type,
-                self.header.channel_count,
-                channel,
-            )?;
             if entry.t_first_ms >= t_start_ms && entry.t_last_ms <= t_end_ms {
-                timestamps.extend_from_slice(&ts);
-                values.extend_from_slice(&vals);
+                decode_block_channel_as_f64_into(
+                    block_bytes,
+                    self.header.value_type,
+                    self.header.channel_count,
+                    channel,
+                    &mut timestamps,
+                    &mut values,
+                )?;
             } else {
-                for (t, v) in ts.into_iter().zip(vals) {
+                tmp_ts.clear();
+                tmp_vals.clear();
+                decode_block_channel_as_f64_into(
+                    block_bytes,
+                    self.header.value_type,
+                    self.header.channel_count,
+                    channel,
+                    &mut tmp_ts,
+                    &mut tmp_vals,
+                )?;
+                for (&t, &v) in tmp_ts.iter().zip(tmp_vals.iter()) {
                     if t >= t_start_ms && t <= t_end_ms {
                         timestamps.push(t);
                         values.push(v);
@@ -1337,11 +1583,15 @@ impl<'a> SspArchive<'a> {
         }
 
         let mut raw_bins = Vec::with_capacity(indices.len());
+        let mut tmp_ts = Vec::new();
+        let mut tmp_vals = Vec::new();
+
         for idx in indices {
             let entry = &self.blocks[idx];
             if entry.t_first_ms >= t_start_ms && entry.t_last_ms <= t_end_ms {
-                // Zero-decode fast path directly from Block Directory!
-                let (v_min, v_max) = entry.channel_minmax[channel];
+                let (v_min, v_max) = self
+                    .block_channel_minmax(idx, channel)
+                    .unwrap_or((f64::NAN, f64::NAN));
                 raw_bins.push(MinMaxBin {
                     t_start_ms: entry.t_first_ms,
                     t_end_ms: entry.t_last_ms,
@@ -1350,13 +1600,16 @@ impl<'a> SspArchive<'a> {
                     sample_count: entry.sample_count as u64,
                 });
             } else {
-                // Partial boundary block: decode only this block & selected channel.
                 let block_bytes = self.verified_block_slice(idx)?;
-                let (ts, vals) = BlockReader::decode_block_channel_as_f64(
+                tmp_ts.clear();
+                tmp_vals.clear();
+                decode_block_channel_as_f64_into(
                     block_bytes,
                     self.header.value_type,
                     self.header.channel_count,
                     channel,
+                    &mut tmp_ts,
+                    &mut tmp_vals,
                 )?;
                 let mut t_lo = i64::MAX;
                 let mut t_hi = i64::MIN;
@@ -1364,7 +1617,7 @@ impl<'a> SspArchive<'a> {
                 let mut v_max = f64::NAN;
                 let mut has_val = false;
                 let mut count = 0u64;
-                for (t, v) in ts.into_iter().zip(vals) {
+                for (&t, &v) in tmp_ts.iter().zip(tmp_vals.iter()) {
                     if t >= t_start_ms && t <= t_end_ms {
                         if t < t_lo {
                             t_lo = t;
@@ -1406,7 +1659,6 @@ impl<'a> SspArchive<'a> {
             return Ok(raw_bins);
         }
 
-        // Merge `raw_bins` evenly into `target` output bins.
         let total = raw_bins.len();
         let mut merged = Vec::with_capacity(target);
         for b in 0..target {
@@ -1426,7 +1678,6 @@ impl<'a> SspArchive<'a> {
 
     fn overlapping_block_indices(&self, t_start_ms: i64, t_end_ms: i64) -> Vec<usize> {
         if self.monotonic {
-            // O(log B) binary search for first block with t_last_ms >= t_start_ms.
             let first = self
                 .blocks
                 .partition_point(|entry| entry.t_last_ms < t_start_ms);
@@ -1449,6 +1700,7 @@ impl<'a> SspArchive<'a> {
         }
     }
 
+    #[inline]
     fn verified_block_slice(&self, idx: usize) -> Result<&'a [u8], SeriesError> {
         let entry = self
             .blocks

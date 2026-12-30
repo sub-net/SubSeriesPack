@@ -1,4 +1,8 @@
-//! Zero-allocation MSB-first bit I/O traits and adapters.
+//! Zero-allocation MSB-first bit I/O traits and high-throughput adapters.
+//!
+//! `SliceBitReader` uses a branchless 56-bit `u64::from_be_bytes` peek/refill strategy
+//! indexed directly by `bits_read`, enabling single-instruction `(!peek).leading_zeros()`
+//! prefix dispatch in DeXOR and Delta-of-Delta decoders with zero `unsafe`.
 
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
@@ -162,10 +166,10 @@ impl BitWriter for SliceBitWriter<'_> {
     }
 }
 
-/// Zero-allocation bit reader over an immutable byte slice.
+/// Zero-allocation bit reader over an immutable byte slice with 56-bit `u64::from_be_bytes`
+/// peek/refill acceleration.
 pub struct SliceBitReader<'a> {
     buf: &'a [u8],
-    byte_pos: usize,
     acc: u64,
     acc_bits: u8,
     bits_read: u64,
@@ -176,14 +180,15 @@ impl<'a> SliceBitReader<'a> {
     /// Creates a new `SliceBitReader` covering all bits of `buf`.
     #[inline]
     pub fn new(buf: &'a [u8]) -> Self {
-        Self {
+        let mut r = Self {
             buf,
-            byte_pos: 0,
             acc: 0,
             acc_bits: 0,
             bits_read: 0,
             total_bits: (buf.len() as u64).saturating_mul(8),
-        }
+        };
+        r.refill();
+        r
     }
 
     /// Creates a new `SliceBitReader` bounded to `bit_len` valid bits within `buf`.
@@ -195,45 +200,79 @@ impl<'a> SliceBitReader<'a> {
         if bit_len > max_bits {
             return Err(SeriesError::UnexpectedEof);
         }
-        Ok(Self {
+        let mut r = Self {
             buf,
-            byte_pos: 0,
             acc: 0,
             acc_bits: 0,
             bits_read: 0,
             total_bits: bit_len,
-        })
+        };
+        r.refill();
+        Ok(r)
     }
 
+    /// Reloads `acc` directly at the current `bits_read` bit position.
+    ///
+    /// Whenever at least 8 bytes remain from `bits_read >> 3`, this performs a single
+    /// `u64::from_be_bytes` load and left-shift by `bits_read & 7`, guaranteeing
+    /// `acc_bits >= 57` in branchless O(1) time.
     #[inline(always)]
-    fn refill(&mut self) {
-        if self.acc_bits == 0 && self.buf.len().saturating_sub(self.byte_pos) >= 8 {
-            let chunk: [u8; 8] = [
-                self.buf[self.byte_pos],
-                self.buf[self.byte_pos + 1],
-                self.buf[self.byte_pos + 2],
-                self.buf[self.byte_pos + 3],
-                self.buf[self.byte_pos + 4],
-                self.buf[self.byte_pos + 5],
-                self.buf[self.byte_pos + 6],
-                self.buf[self.byte_pos + 7],
-            ];
-            self.acc = u64::from_be_bytes(chunk);
-            self.acc_bits = 64;
-            self.byte_pos += 8;
-            return;
+    pub(crate) fn refill(&mut self) {
+        let byte_idx = (self.bits_read >> 3) as usize;
+        let bit_off = (self.bits_read & 7) as u32;
+        if self.buf.len().saturating_sub(byte_idx) >= 8 {
+            let s = &self.buf[byte_idx..byte_idx + 8];
+            let word = u64::from_be_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+            self.acc = word << bit_off;
+            self.acc_bits = (64 - bit_off) as u8;
+        } else {
+            self.refill_tail(byte_idx, bit_off);
         }
-        while self.acc_bits <= 56 && self.byte_pos < self.buf.len() {
-            let b = self.buf[self.byte_pos] as u64;
-            self.acc |= b << (56 - self.acc_bits);
-            self.acc_bits += 8;
-            self.byte_pos += 1;
+    }
+
+    #[cold]
+    fn refill_tail(&mut self, byte_idx: usize, bit_off: u32) {
+        let mut word = 0u64;
+        let rem = self.buf.len().saturating_sub(byte_idx);
+        let mut i = 0usize;
+        while i < rem {
+            word |= (self.buf[byte_idx + i] as u64) << (56 - (i * 8));
+            i += 1;
         }
+        let avail_bits = (rem * 8).saturating_sub(bit_off as usize);
+        self.acc = word << bit_off;
+        self.acc_bits = avail_bits as u8;
+    }
+
+    /// Ensures `acc` holds at least `min_bits` valid bits (up to 56) whenever enough bits
+    /// remain in the buffer, then returns the MSB-aligned `u64` peek window.
+    #[cfg(feature = "alloc")]
+    #[inline(always)]
+    pub(crate) fn peek_u64(&mut self, min_bits: u8) -> u64 {
+        if self.acc_bits < min_bits {
+            self.refill();
+        }
+        self.acc
+    }
+
+    /// Consumes `count` (`1..=56`) bits that were already peeked from [`Self::peek_u64`],
+    /// returning `Err(UnexpectedEof)` if consuming would pass `total_bits`.
+    #[cfg(feature = "alloc")]
+    #[inline(always)]
+    pub(crate) fn consume(&mut self, count: u8) -> Result<(), SeriesError> {
+        let next_read = self.bits_read + (count as u64);
+        if next_read > self.total_bits {
+            return Err(SeriesError::UnexpectedEof);
+        }
+        self.bits_read = next_read;
+        self.acc <<= count;
+        self.acc_bits = self.acc_bits.saturating_sub(count);
+        Ok(())
     }
 }
 
 impl BitReader for SliceBitReader<'_> {
-    #[inline]
+    #[inline(always)]
     fn read_bits(&mut self, count: u8) -> Result<u64, SeriesError> {
         if count == 0 {
             return Ok(0);
@@ -242,13 +281,15 @@ impl BitReader for SliceBitReader<'_> {
             return Err(SeriesError::CorruptedStream("bit count > 64"));
         }
         let need = count as u64;
-        if need > self.total_bits - self.bits_read {
+        if need > self.total_bits.saturating_sub(self.bits_read) {
             return Err(SeriesError::UnexpectedEof);
         }
-        self.bits_read += need;
-
+        if self.acc_bits < count {
+            self.refill();
+        }
         if self.acc_bits >= count {
             let val = self.acc >> (64 - count);
+            self.bits_read += need;
             if count == 64 {
                 self.acc = 0;
                 self.acc_bits = 0;
@@ -259,23 +300,7 @@ impl BitReader for SliceBitReader<'_> {
             return Ok(val);
         }
 
-        // Need more bits than currently buffered in `acc`.
-        if self.acc_bits == 0 {
-            self.refill();
-            if self.acc_bits >= count {
-                let val = self.acc >> (64 - count);
-                if count == 64 {
-                    self.acc = 0;
-                    self.acc_bits = 0;
-                } else {
-                    self.acc <<= count;
-                    self.acc_bits -= count;
-                }
-                return Ok(val);
-            }
-        }
-
-        // Consume what is in `acc`, refill, and consume the rest.
+        // Only reachable when `count > 56` and `bit_off != 0` (split across two 64-bit refills).
         let first_bits = self.acc_bits;
         let rem_bits = count - first_bits;
         let high = if first_bits == 0 {
@@ -283,6 +308,7 @@ impl BitReader for SliceBitReader<'_> {
         } else {
             self.acc >> (64 - first_bits)
         };
+        self.bits_read += first_bits as u64;
         self.acc = 0;
         self.acc_bits = 0;
         self.refill();
@@ -290,6 +316,7 @@ impl BitReader for SliceBitReader<'_> {
             return Err(SeriesError::UnexpectedEof);
         }
         let low = self.acc >> (64 - rem_bits);
+        self.bits_read += rem_bits as u64;
         if rem_bits == 64 {
             self.acc = 0;
             self.acc_bits = 0;
@@ -329,7 +356,7 @@ impl BitReader for SliceBitReader<'_> {
 
     #[inline]
     fn bits_remaining(&self) -> u64 {
-        self.total_bits - self.bits_read
+        self.total_bits.saturating_sub(self.bits_read)
     }
 }
 
@@ -392,7 +419,7 @@ impl VecBitWriter {
 
 #[cfg(feature = "alloc")]
 impl BitWriter for VecBitWriter {
-    #[inline]
+    #[inline(always)]
     fn write_bits(&mut self, value: u64, count: u8) -> Result<(), SeriesError> {
         if count == 0 {
             return Ok(());
