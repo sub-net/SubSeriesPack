@@ -180,7 +180,14 @@ pub(crate) fn decode_dod_slice_fast(
             let slice = &mut dst[i..i + zeros];
             #[cfg(feature = "simd")]
             {
-                prev_ts = crate::simd::fill_arithmetic_i64(slice, prev_ts, prev_delta);
+                if zeros >= 8 {
+                    prev_ts = crate::simd::fill_arithmetic_i64(slice, prev_ts, prev_delta);
+                } else {
+                    for slot in slice.iter_mut() {
+                        prev_ts = prev_ts.wrapping_add(prev_delta);
+                        *slot = prev_ts;
+                    }
+                }
             }
             #[cfg(not(feature = "simd"))]
             {

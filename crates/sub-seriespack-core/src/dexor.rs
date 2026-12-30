@@ -20,13 +20,13 @@ use crate::decimal::{
 };
 use crate::error::SeriesError;
 
-const EX_RHO: u8 = 8;
-const EX_MAX_EL_F64: u8 = 12;
+pub(crate) const EX_RHO: u8 = 8;
+pub(crate) const EX_MAX_EL_F64: u8 = 12;
 const EX_MAX_EL_F32: u8 = 9;
 const NEG_ZERO_F64_BITS: u64 = 0x8000_0000_0000_0000;
 const NEG_ZERO_F32_BITS: u32 = 0x8000_0000;
 /// Consecutive exceptions before bypassing decimal tail search (probing 1 in 16 samples).
-const EX_BYPASS_THRESHOLD: u8 = 8;
+pub(crate) const EX_BYPASS_THRESHOLD: u8 = 8;
 const EX_BYPASS_PROBE_LIMIT: u8 = EX_BYPASS_THRESHOLD + 16;
 
 /// Stateful `O(1)` DeXOR value encoder/decoder state for `f64` (32 bytes, zero heap).
@@ -86,10 +86,28 @@ impl DeXorValueStateF64 {
         self.init_first(first_bits);
     }
 
+    #[cfg(all(feature = "alloc", feature = "simd", target_arch = "x86_64"))]
+    #[inline(always)]
+    pub(crate) const fn prev_bits(&self) -> u64 {
+        self.prev_bits
+    }
+
+    #[cfg(all(feature = "alloc", feature = "simd", target_arch = "x86_64"))]
+    #[inline(always)]
+    pub(crate) const fn prev_q(&self) -> i8 {
+        self.prev_q
+    }
+
+    #[cfg(all(feature = "alloc", feature = "simd", target_arch = "x86_64"))]
+    #[inline(always)]
+    pub(crate) const fn ex_run(&self) -> u8 {
+        self.ex_run
+    }
+
     /// Encodes a contiguous slice of `f64` values (after `first_bits`) into `out`.
     ///
-    /// When `feature = "simd"` is enabled, pre-computes 8-wide exact `v_int` at `prev_q` in
-    /// AVX-512 / AVX2 to accelerate decimal block encoding while staying 100% wire-identical.
+    /// When `feature = "simd"` is enabled on x86_64, dispatches ONCE per block to a whole-block
+    /// `#[target_feature(enable = "avx2")]` encoder (zero inner-loop ABI spills or `vzeroupper`).
     #[cfg(feature = "alloc")]
     #[inline]
     pub(crate) fn encode_block_slice<W: BitWriter>(
@@ -98,59 +116,19 @@ impl DeXorValueStateF64 {
         out: &mut W,
     ) -> Result<(), SeriesError> {
         #[cfg(feature = "simd")]
-        {
-            let mut i = 0usize;
-            let n = slice.len();
-            let mut v_ints = [0i64; 8];
-            while i + 8 <= n {
-                if self.ex_run >= EX_BYPASS_THRESHOLD {
-                    for &v in &slice[i..i + 8] {
-                        self.encode_next(v, out)?;
-                    }
-                    i += 8;
-                    continue;
-                }
-                let q_batch = self.prev_q;
-                let chunk: [f64; 8] = [
-                    slice[i],
-                    slice[i + 1],
-                    slice[i + 2],
-                    slice[i + 3],
-                    slice[i + 4],
-                    slice[i + 5],
-                    slice[i + 6],
-                    slice[i + 7],
-                ];
-                let valid_mask =
-                    crate::simd::batch_exact_int_at_q_f64_x8(&chunk, q_batch, &mut v_ints);
-                for k in 0..8 {
-                    let v = chunk[k];
-                    if self.prev_q == q_batch && ((valid_mask >> k) & 1) != 0 {
-                        self.encode_next_precomputed(v, v_ints[k], out)?;
-                    } else {
-                        self.encode_next(v, out)?;
-                    }
-                }
-                i += 8;
-            }
-            for &v in &slice[i..] {
-                self.encode_next(v, out)?;
-            }
-            Ok(())
+        if let Some(res) = crate::simd::try_encode_f64_block_simd(self, slice, out) {
+            return res;
         }
-        #[cfg(not(feature = "simd"))]
-        {
-            for &v in slice {
-                self.encode_next(v, out)?;
-            }
-            Ok(())
+        for &v in slice {
+            self.encode_next(v, out)?;
         }
+        Ok(())
     }
 
     /// Fast encoder path when caller already proved `exact_int_at_q_f64(val, v_bits, self.prev_q) == Some(v_int)`.
-    #[cfg(all(feature = "alloc", feature = "simd"))]
-    #[inline]
-    fn encode_next_precomputed<W: BitWriter>(
+    #[cfg(all(feature = "alloc", feature = "simd", target_arch = "x86_64"))]
+    #[inline(always)]
+    pub(crate) fn encode_next_precomputed<W: BitWriter>(
         &mut self,
         val: f64,
         v_int: i64,
@@ -588,15 +566,20 @@ impl DeXorValueStateF64 {
 
     /// High-throughput zero-copy block decoder writing directly into pre-sized `dst[..n]`.
     ///
-    /// Uses lazy adaptive-width `peek_u64` (refilling only when `acc_bits < case10_bits.max(13)`),
-    /// burst `leading_zeros()` repeat fills (zero re-division on Case `0`), hoisted `POW10_F64`
-    /// scaling, and direct slice stores so OoO execution pipelines consecutive `divsd` instructions.
+    /// On x86_64 with `feature = "simd"`, dispatches ONCE per block to a whole-block hoisted
+    /// `#[target_feature(enable = "avx2")]` decoder (zero inner-loop ABI spills or `vzeroupper`).
+    /// On other SIMD targets (AArch64 NEON, WASM `simd128`), uses compile-time SIMD batching.
     #[cfg(feature = "alloc")]
     pub(crate) fn decode_block_into_slice(
         first_bits: u64,
         inp: &mut SliceBitReader<'_>,
         dst: &mut [f64],
     ) -> Result<(), SeriesError> {
+        #[cfg(feature = "simd")]
+        if let Some(res) = crate::simd::try_decode_f64_block_simd(first_bits, inp, dst) {
+            return res;
+        }
+
         let n = dst.len();
         if n == 0 {
             return Ok(());
@@ -622,13 +605,12 @@ impl DeXorValueStateF64 {
         let mut c10_limit = 1u64;
         let mut c10_scale = 1.0f64;
 
-        // Under `feature = "simd"`, batch consecutive Case 10 values (never Case 0 repeats!)
-        // into a 16-lane stack buffer and convert with AVX-512 / AVX2 / NEON / WASM simd128.
-        #[cfg(feature = "simd")]
+        // On non-x86_64 SIMD targets (AArch64 NEON / WASM simd128), batch Case 10 runs cleanly.
+        #[cfg(all(feature = "simd", not(target_arch = "x86_64")))]
         let mut batch_ints = [0i64; 16];
-        #[cfg(feature = "simd")]
+        #[cfg(all(feature = "simd", not(target_arch = "x86_64")))]
         let mut batch_len = 0usize;
-        #[cfg(feature = "simd")]
+        #[cfg(all(feature = "simd", not(target_arch = "x86_64")))]
         let mut batch_start = 1usize;
 
         let mut idx = 1usize;
@@ -637,7 +619,7 @@ impl DeXorValueStateF64 {
 
             // Case 0: exact bit repeat — burst-fill consecutive 0 bits with zero divisions!
             if (peek as i64) >= 0 {
-                #[cfg(feature = "simd")]
+                #[cfg(all(feature = "simd", not(target_arch = "x86_64")))]
                 if batch_len > 0 {
                     crate::simd::convert_i64_scaled_f64(
                         &batch_ints[..batch_len],
@@ -698,7 +680,7 @@ impl DeXorValueStateF64 {
                 if v_int.unsigned_abs() >= (F64_MAX_EXACT_INT as u64) {
                     return Err(SeriesError::CorruptedStream("DeXOR mantissa out of range"));
                 }
-                #[cfg(feature = "simd")]
+                #[cfg(all(feature = "simd", not(target_arch = "x86_64")))]
                 {
                     if crate::simd::fits_magic_bias_i64(v_int) {
                         if batch_len == 0 {
@@ -741,7 +723,7 @@ impl DeXorValueStateF64 {
             }
 
             // Cold transition cases (110 / 1110 / 1111): flush pending SIMD batch first.
-            #[cfg(feature = "simd")]
+            #[cfg(all(feature = "simd", not(target_arch = "x86_64")))]
             if batch_len > 0 {
                 crate::simd::convert_i64_scaled_f64(
                     &batch_ints[..batch_len],
@@ -885,7 +867,7 @@ impl DeXorValueStateF64 {
             }
         }
 
-        #[cfg(feature = "simd")]
+        #[cfg(all(feature = "simd", not(target_arch = "x86_64")))]
         if batch_len > 0 {
             crate::simd::convert_i64_scaled_f64(
                 &batch_ints[..batch_len],
@@ -1617,7 +1599,7 @@ fn read_suffix<R: BitReader>(
 
 #[inline(always)]
 #[cfg(feature = "alloc")]
-fn read_suffix_fast(
+pub(crate) fn read_suffix_fast(
     alpha_sign: i8,
     delta: u8,
     inp: &mut SliceBitReader<'_>,

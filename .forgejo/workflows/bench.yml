@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build release CLI (SIMD + AVX-512)
+      - name: Build release CLI (SIMD)
         run: |
           set -euo pipefail
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
@@ -32,7 +32,7 @@ jobs:
           export CARGO_TARGET_DIR="${RUNNER_TEMP:-/tmp}/subseriespack-bench-target"
           rm -rf "${CARGO_TARGET_DIR}"
           mkdir -p "${CARGO_TARGET_DIR}"
-          cargo build --locked --release -p sub-seriespack-cli --features avx512 --bin sub-seriespack
+          cargo build --locked --release -p sub-seriespack-cli --bin sub-seriespack
 
       - name: Run Section 5.2 gate check and 4-profile stress suite
         run: |
