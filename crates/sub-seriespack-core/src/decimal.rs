@@ -107,9 +107,7 @@ pub const RECIP10_LO_F64: [f64; 23] = [
 ];
 
 /// Exact IEEE-754 `f32` powers of 10 for `10^0..=10^10` (all 11 are exact in `f32`).
-pub const POW10_F32: [f32; 11] = [
-    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10,
-];
+pub const POW10_F32: [f32; 11] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10];
 
 /// Maximum exact integer magnitude in `f64` (`2^53`).
 pub const F64_MAX_EXACT_INT: i64 = 1i64 << 53;
@@ -408,7 +406,8 @@ fn find_tail_f64_inner<const SKIP_HINT: bool>(
     if !(-120..=90).contains(&exp2) {
         return None;
     }
-    let q_lower = (((exp2 - 52) * 301).div_euclid(1000) - 1).clamp(Q_MIN as i32, Q_MAX as i32) as i8;
+    let q_lower =
+        (((exp2 - 52) * 301).div_euclid(1000) - 1).clamp(Q_MIN as i32, Q_MAX as i32) as i8;
     let mut q = q_hint.clamp(q_lower, Q_MAX);
 
     let near_int = |cand_q: i8| -> Option<i64> {
@@ -510,7 +509,8 @@ fn find_tail_f32_inner<const SKIP_HINT: bool>(
     if !(-90..=62).contains(&exp2) {
         return None;
     }
-    let q_lower = (((exp2 - 24) * 301).div_euclid(1000) - 1).clamp(Q_MIN as i32, Q_MAX as i32) as i8;
+    let q_lower =
+        (((exp2 - 24) * 301).div_euclid(1000) - 1).clamp(Q_MIN as i32, Q_MAX as i32) as i8;
     let mut q = q_hint.clamp(q_lower, Q_MAX);
 
     let near_int = |cand_q: i8| -> Option<i64> {
@@ -737,16 +737,7 @@ mod tests {
     fn div_pow10_and_decimal_digits_match_reference() {
         for (exp, &pow) in POW10_I64.iter().enumerate().take(16) {
             let denom = pow as u64;
-            let bases = [
-                0u64,
-                1,
-                2,
-                9,
-                10,
-                99,
-                1000,
-                ((1u64 << 53) - 1) / denom,
-            ];
+            let bases = [0u64, 1, 2, 9, 10, 99, 1000, ((1u64 << 53) - 1) / denom];
             for base in bases {
                 for delta in -2i64..=2 {
                     let x_i128 = (base as i128) * (denom as i128) + (delta as i128);

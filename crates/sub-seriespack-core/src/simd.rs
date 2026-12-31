@@ -18,14 +18,14 @@
 
 #[cfg(all(feature = "alloc", target_arch = "x86_64"))]
 use crate::bits::{BitReader, SliceBitReader, VecBitWriter};
-use crate::decimal::{POW10_F32, POW10_F64};
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-use crate::decimal::{RECIP10_HI_F64, RECIP10_LO_F64};
 #[cfg(all(feature = "alloc", target_arch = "x86_64"))]
 use crate::decimal::{
     compute_alpha_pair_f64, F64_MAX_EXACT_INT, L_BAR, MAX_DELTA_F64, POW10_I64, Q_BIAS, Q_MAX,
     Q_MIN,
 };
+use crate::decimal::{POW10_F32, POW10_F64};
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use crate::decimal::{RECIP10_HI_F64, RECIP10_LO_F64};
 #[cfg(all(feature = "alloc", target_arch = "x86_64"))]
 use crate::dexor::{
     cold_corrupted, cold_corrupted_or_eof, cold_corrupted_or_eof_after, cold_eof, read_suffix_fast,
@@ -284,10 +284,7 @@ pub fn batch_exact_int_at_q_f64_x8(vals: &[f64; 8], q: i8, out_ints: &mut [i64; 
     for k in 0..8 {
         let v = vals[k];
         let bits = v.to_bits();
-        if v.is_finite()
-            && !crate::decimal::is_subnormal_f64(v)
-            && bits != 0x8000_0000_0000_0000
-        {
+        if v.is_finite() && !crate::decimal::is_subnormal_f64(v) && bits != 0x8000_0000_0000_0000 {
             if let Some(vi) = crate::decimal::exact_int_at_q_f64(v, bits, q) {
                 out_ints[k] = vi;
                 mask |= 1u8 << k;
@@ -695,8 +692,7 @@ unsafe fn decode_f64_block_avx2_fma(
                                 ));
                             }
                             inp.consume_buffered(c10_total_x4);
-                            let mv =
-                                _mm256_set_epi64x(m3 as i64, m2 as i64, m1 as i64, m0 as i64);
+                            let mv = _mm256_set_epi64x(m3 as i64, m2 as i64, m1 as i64, m0 as i64);
                             let biased = if prev_alpha_sign < 0 {
                                 _mm256_sub_epi64(c10_alpha_biased_v, mv)
                             } else {
@@ -801,19 +797,17 @@ unsafe fn decode_f64_block_avx2_fma(
                 let neg = ((peek >> 61) & 1) != 0;
                 let mag = (peek << 3) >> (64 - c10_width);
                 if mag >= c10_limit {
-                    return Err(cold_corrupted_or_eof(
-                        inp,
-                        "DeXOR suffix exceeds 10^delta",
-                    ));
+                    return Err(cold_corrupted_or_eof(inp, "DeXOR suffix exceeds 10^delta"));
                 }
-                if neg { -(mag as i64) } else { mag as i64 }
+                if neg {
+                    -(mag as i64)
+                } else {
+                    mag as i64
+                }
             } else {
                 let mag = (peek << 2) >> (64 - c10_width);
                 if mag >= c10_limit {
-                    return Err(cold_corrupted_or_eof(
-                        inp,
-                        "DeXOR suffix exceeds 10^delta",
-                    ));
+                    return Err(cold_corrupted_or_eof(inp, "DeXOR suffix exceeds 10^delta"));
                 }
                 if prev_alpha_sign < 0 {
                     -(mag as i64)
@@ -871,12 +865,13 @@ unsafe fn decode_f64_block_avx2_fma(
                         (alpha_sign < 0, (peek << 7) >> (64 - width))
                     };
                     if mag >= limit {
-                        return Err(cold_corrupted_or_eof(
-                            inp,
-                            "DeXOR suffix exceeds 10^delta",
-                        ));
+                        return Err(cold_corrupted_or_eof(inp, "DeXOR suffix exceeds 10^delta"));
                     }
-                    if neg { -(mag as i64) } else { mag as i64 }
+                    if neg {
+                        -(mag as i64)
+                    } else {
+                        mag as i64
+                    }
                 } else {
                     inp.consume(7)?;
                     read_suffix_fast(alpha_sign, delta, inp)?
@@ -925,11 +920,7 @@ unsafe fn decode_f64_block_avx2_fma(
             let q_enc = ((peek >> 55) & 0x1F) as i8;
             let q = q_enc - Q_BIAS;
             if !(Q_MIN..=Q_MAX).contains(&q) {
-                return Err(cold_corrupted_or_eof_after(
-                    inp,
-                    13,
-                    "invalid DeXOR tail q",
-                ));
+                return Err(cold_corrupted_or_eof_after(inp, 13, "invalid DeXOR tail q"));
             }
             let delta = ((peek >> 51) & 0xF) as u8;
             if delta > MAX_DELTA_F64 {
@@ -956,12 +947,13 @@ unsafe fn decode_f64_block_avx2_fma(
                         (alpha_sign < 0, (peek << 13) >> (64 - width))
                     };
                     if mag >= limit {
-                        return Err(cold_corrupted_or_eof(
-                            inp,
-                            "DeXOR suffix exceeds 10^delta",
-                        ));
+                        return Err(cold_corrupted_or_eof(inp, "DeXOR suffix exceeds 10^delta"));
                     }
-                    if neg { -(mag as i64) } else { mag as i64 }
+                    if neg {
+                        -(mag as i64)
+                    } else {
+                        mag as i64
+                    }
                 } else {
                     inp.consume(13)?;
                     read_suffix_fast(alpha_sign, delta, inp)?
@@ -1062,10 +1054,10 @@ unsafe fn encode_f64_block_avx2_fma(
     out: &mut VecBitWriter,
 ) -> Result<(), SeriesError> {
     use core::arch::x86_64::{
-        _mm256_add_pd, _mm256_and_pd, _mm256_castpd_si256, _mm256_castsi256_pd, _mm256_cmp_pd,
-        _mm256_cmpeq_epi64, _mm256_fmadd_pd, _mm256_loadu_pd, _mm256_movemask_pd, _mm256_mul_pd,
-        _mm256_set1_epi64x, _mm256_set1_pd, _mm256_storeu_si256, _mm256_sub_epi64, _mm256_sub_pd,
-        __m256i, _CMP_LT_OQ,
+        __m256i, _mm256_add_pd, _mm256_and_pd, _mm256_castpd_si256, _mm256_castsi256_pd,
+        _mm256_cmp_pd, _mm256_cmpeq_epi64, _mm256_fmadd_pd, _mm256_loadu_pd, _mm256_movemask_pd,
+        _mm256_mul_pd, _mm256_set1_epi64x, _mm256_set1_pd, _mm256_storeu_si256, _mm256_sub_epi64,
+        _mm256_sub_pd, _CMP_LT_OQ,
     };
 
     let abs_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7FFF_FFFF_FFFF_FFFF_u64 as i64));
@@ -1269,8 +1261,7 @@ unsafe fn decode_f64_block_avx2(
                                 ));
                             }
                             inp.consume_buffered(c10_total_x4);
-                            let mv =
-                                _mm256_set_epi64x(m3 as i64, m2 as i64, m1 as i64, m0 as i64);
+                            let mv = _mm256_set_epi64x(m3 as i64, m2 as i64, m1 as i64, m0 as i64);
                             let biased = if prev_alpha_sign < 0 {
                                 _mm256_sub_epi64(c10_alpha_biased_v, mv)
                             } else {
@@ -1373,19 +1364,17 @@ unsafe fn decode_f64_block_avx2(
                 let neg = ((peek >> 61) & 1) != 0;
                 let mag = (peek << 3) >> (64 - c10_width);
                 if mag >= c10_limit {
-                    return Err(cold_corrupted_or_eof(
-                        inp,
-                        "DeXOR suffix exceeds 10^delta",
-                    ));
+                    return Err(cold_corrupted_or_eof(inp, "DeXOR suffix exceeds 10^delta"));
                 }
-                if neg { -(mag as i64) } else { mag as i64 }
+                if neg {
+                    -(mag as i64)
+                } else {
+                    mag as i64
+                }
             } else {
                 let mag = (peek << 2) >> (64 - c10_width);
                 if mag >= c10_limit {
-                    return Err(cold_corrupted_or_eof(
-                        inp,
-                        "DeXOR suffix exceeds 10^delta",
-                    ));
+                    return Err(cold_corrupted_or_eof(inp, "DeXOR suffix exceeds 10^delta"));
                 }
                 if prev_alpha_sign < 0 {
                     -(mag as i64)
@@ -1442,12 +1431,13 @@ unsafe fn decode_f64_block_avx2(
                         (alpha_sign < 0, (peek << 7) >> (64 - width))
                     };
                     if mag >= limit {
-                        return Err(cold_corrupted_or_eof(
-                            inp,
-                            "DeXOR suffix exceeds 10^delta",
-                        ));
+                        return Err(cold_corrupted_or_eof(inp, "DeXOR suffix exceeds 10^delta"));
                     }
-                    if neg { -(mag as i64) } else { mag as i64 }
+                    if neg {
+                        -(mag as i64)
+                    } else {
+                        mag as i64
+                    }
                 } else {
                     inp.consume(7)?;
                     read_suffix_fast(alpha_sign, delta, inp)?
@@ -1495,11 +1485,7 @@ unsafe fn decode_f64_block_avx2(
             let q_enc = ((peek >> 55) & 0x1F) as i8;
             let q = q_enc - Q_BIAS;
             if !(Q_MIN..=Q_MAX).contains(&q) {
-                return Err(cold_corrupted_or_eof_after(
-                    inp,
-                    13,
-                    "invalid DeXOR tail q",
-                ));
+                return Err(cold_corrupted_or_eof_after(inp, 13, "invalid DeXOR tail q"));
             }
             let delta = ((peek >> 51) & 0xF) as u8;
             if delta > MAX_DELTA_F64 {
@@ -1526,12 +1512,13 @@ unsafe fn decode_f64_block_avx2(
                         (alpha_sign < 0, (peek << 13) >> (64 - width))
                     };
                     if mag >= limit {
-                        return Err(cold_corrupted_or_eof(
-                            inp,
-                            "DeXOR suffix exceeds 10^delta",
-                        ));
+                        return Err(cold_corrupted_or_eof(inp, "DeXOR suffix exceeds 10^delta"));
                     }
-                    if neg { -(mag as i64) } else { mag as i64 }
+                    if neg {
+                        -(mag as i64)
+                    } else {
+                        mag as i64
+                    }
                 } else {
                     inp.consume(13)?;
                     read_suffix_fast(alpha_sign, delta, inp)?
@@ -1626,10 +1613,10 @@ unsafe fn encode_f64_block_avx2(
     out: &mut VecBitWriter,
 ) -> Result<(), SeriesError> {
     use core::arch::x86_64::{
-        _mm256_add_pd, _mm256_and_pd, _mm256_castpd_si256, _mm256_castsi256_pd, _mm256_cmp_pd,
-        _mm256_cmpeq_epi64, _mm256_div_pd, _mm256_loadu_pd, _mm256_movemask_pd, _mm256_mul_pd,
-        _mm256_set1_epi64x, _mm256_set1_pd, _mm256_storeu_si256, _mm256_sub_epi64, _mm256_sub_pd,
-        __m256i, _CMP_LT_OQ,
+        __m256i, _mm256_add_pd, _mm256_and_pd, _mm256_castpd_si256, _mm256_castsi256_pd,
+        _mm256_cmp_pd, _mm256_cmpeq_epi64, _mm256_div_pd, _mm256_loadu_pd, _mm256_movemask_pd,
+        _mm256_mul_pd, _mm256_set1_epi64x, _mm256_set1_pd, _mm256_storeu_si256, _mm256_sub_epi64,
+        _mm256_sub_pd, _CMP_LT_OQ,
     };
 
     let abs_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7FFF_FFFF_FFFF_FFFF_u64 as i64));
@@ -1777,7 +1764,10 @@ unsafe fn crc32c_x86_sse42_pclmul(state: u32, mut data: &[u8]) -> u32 {
             let (w0, w1, w2) = unsafe {
                 (
                     p.add(off).cast::<u64>().read_unaligned().to_le(),
-                    p.add(LONG_LANE + off).cast::<u64>().read_unaligned().to_le(),
+                    p.add(LONG_LANE + off)
+                        .cast::<u64>()
+                        .read_unaligned()
+                        .to_le(),
                     p.add(2 * LONG_LANE + off)
                         .cast::<u64>()
                         .read_unaligned()
@@ -1869,8 +1859,8 @@ unsafe fn crc32c_x86_sse42(state: u32, data: &[u8]) -> u32 {
 #[target_feature(enable = "avx2,fma")]
 unsafe fn convert_i64_scaled_f64_avx2_fma(ints: &[i64], q: i8, dst: &mut [f64]) {
     use core::arch::x86_64::{
-        _mm256_add_epi64, _mm256_castsi256_pd, _mm256_fmadd_pd, _mm256_loadu_si256, _mm256_mul_pd,
-        _mm256_set1_epi64x, _mm256_set1_pd, _mm256_storeu_pd, _mm256_sub_pd, __m256i,
+        __m256i, _mm256_add_epi64, _mm256_castsi256_pd, _mm256_fmadd_pd, _mm256_loadu_si256,
+        _mm256_mul_pd, _mm256_set1_epi64x, _mm256_set1_pd, _mm256_storeu_pd, _mm256_sub_pd,
     };
 
     let magic_i = _mm256_set1_epi64x(MAGIC_BIAS_I64);
@@ -1917,8 +1907,8 @@ unsafe fn convert_i64_scaled_f64_avx2_fma(ints: &[i64], q: i8, dst: &mut [f64]) 
 #[target_feature(enable = "avx2")]
 unsafe fn convert_i64_scaled_f64_avx2(ints: &[i64], q: i8, dst: &mut [f64]) {
     use core::arch::x86_64::{
-        _mm256_add_epi64, _mm256_castsi256_pd, _mm256_div_pd, _mm256_loadu_si256, _mm256_mul_pd,
-        _mm256_set1_epi64x, _mm256_set1_pd, _mm256_storeu_pd, _mm256_sub_pd, __m256i,
+        __m256i, _mm256_add_epi64, _mm256_castsi256_pd, _mm256_div_pd, _mm256_loadu_si256,
+        _mm256_mul_pd, _mm256_set1_epi64x, _mm256_set1_pd, _mm256_storeu_pd, _mm256_sub_pd,
     };
 
     let magic_i = _mm256_set1_epi64x(MAGIC_BIAS_I64);
@@ -1990,16 +1980,12 @@ unsafe fn convert_i64_scaled_f64_avx512(ints: &[i64], q: i8, dst: &mut [f64]) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn batch_exact_int_at_q_f64_avx2_fma(
-    vals: &[f64; 8],
-    q: i8,
-    out_ints: &mut [i64; 8],
-) -> u8 {
+unsafe fn batch_exact_int_at_q_f64_avx2_fma(vals: &[f64; 8], q: i8, out_ints: &mut [i64; 8]) -> u8 {
     use core::arch::x86_64::{
-        _mm256_add_pd, _mm256_and_pd, _mm256_castpd_si256, _mm256_castsi256_pd, _mm256_cmp_pd,
-        _mm256_cmpeq_epi64, _mm256_fmadd_pd, _mm256_loadu_pd, _mm256_movemask_pd, _mm256_mul_pd,
-        _mm256_set1_epi64x, _mm256_set1_pd, _mm256_storeu_si256, _mm256_sub_epi64, _mm256_sub_pd,
-        __m256i, _CMP_LT_OQ,
+        __m256i, _mm256_add_pd, _mm256_and_pd, _mm256_castpd_si256, _mm256_castsi256_pd,
+        _mm256_cmp_pd, _mm256_cmpeq_epi64, _mm256_fmadd_pd, _mm256_loadu_pd, _mm256_movemask_pd,
+        _mm256_mul_pd, _mm256_set1_epi64x, _mm256_set1_pd, _mm256_storeu_si256, _mm256_sub_epi64,
+        _mm256_sub_pd, _CMP_LT_OQ,
     };
 
     let abs_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7FFF_FFFF_FFFF_FFFF_u64 as i64));
@@ -2049,10 +2035,10 @@ unsafe fn batch_exact_int_at_q_f64_avx2_fma(
 #[target_feature(enable = "avx2")]
 unsafe fn batch_exact_int_at_q_f64_avx2(vals: &[f64; 8], q: i8, out_ints: &mut [i64; 8]) -> u8 {
     use core::arch::x86_64::{
-        _mm256_add_pd, _mm256_and_pd, _mm256_castpd_si256, _mm256_castsi256_pd, _mm256_cmp_pd,
-        _mm256_cmpeq_epi64, _mm256_div_pd, _mm256_loadu_pd, _mm256_movemask_pd, _mm256_mul_pd,
-        _mm256_set1_epi64x, _mm256_set1_pd, _mm256_storeu_si256, _mm256_sub_epi64, _mm256_sub_pd,
-        __m256i, _CMP_LT_OQ,
+        __m256i, _mm256_add_pd, _mm256_and_pd, _mm256_castpd_si256, _mm256_castsi256_pd,
+        _mm256_cmp_pd, _mm256_cmpeq_epi64, _mm256_div_pd, _mm256_loadu_pd, _mm256_movemask_pd,
+        _mm256_mul_pd, _mm256_set1_epi64x, _mm256_set1_pd, _mm256_storeu_si256, _mm256_sub_epi64,
+        _mm256_sub_pd, _CMP_LT_OQ,
     };
 
     let abs_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7FFF_FFFF_FFFF_FFFF_u64 as i64));
@@ -2100,10 +2086,10 @@ unsafe fn batch_exact_int_at_q_f64_avx2(vals: &[f64; 8], q: i8, out_ints: &mut [
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
 unsafe fn batch_exact_int_at_q_f64_avx512(vals: &[f64; 8], q: i8, out_ints: &mut [i64; 8]) -> u8 {
     use core::arch::x86_64::{
-        _mm512_and_si512, _mm512_castpd_si512, _mm512_castsi512_pd, _mm512_cmpeq_epi64_mask,
-        _mm512_cmp_pd_mask, _mm512_cvtepi64_pd, _mm512_cvtpd_epi64, _mm512_div_pd, _mm512_fmadd_pd,
-        _mm512_loadu_pd, _mm512_mul_pd, _mm512_set1_epi64, _mm512_set1_pd, _mm512_storeu_si512,
-        _CMP_LT_OQ,
+        _mm512_and_si512, _mm512_castpd_si512, _mm512_castsi512_pd, _mm512_cmp_pd_mask,
+        _mm512_cmpeq_epi64_mask, _mm512_cvtepi64_pd, _mm512_cvtpd_epi64, _mm512_div_pd,
+        _mm512_fmadd_pd, _mm512_loadu_pd, _mm512_mul_pd, _mm512_set1_epi64, _mm512_set1_pd,
+        _mm512_storeu_si512, _CMP_LT_OQ,
     };
 
     let abs_mask = _mm512_set1_epi64(0x7FFF_FFFF_FFFF_FFFF_u64 as i64);
@@ -2223,7 +2209,7 @@ unsafe fn minmax_f64_avx2(slice: &[f64]) -> (f64, f64) {
 #[target_feature(enable = "avx2")]
 unsafe fn fill_arithmetic_i64_avx2(dst: &mut [i64], prev_ts: i64, delta: i64) -> i64 {
     use core::arch::x86_64::{
-        _mm256_add_epi64, _mm256_set1_epi64x, _mm256_set_epi64x, _mm256_storeu_si256, __m256i,
+        __m256i, _mm256_add_epi64, _mm256_set1_epi64x, _mm256_set_epi64x, _mm256_storeu_si256,
     };
 
     let d1 = delta;

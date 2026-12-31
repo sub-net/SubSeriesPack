@@ -345,7 +345,11 @@ fn pathological_ieee754_f64_bit_exact() {
     for (idx, (&exp_t, &exp_v)) in timestamps.iter().zip(values.iter()).enumerate() {
         let (got_t, got_v) = dec.next(&mut r).unwrap().expect("expected sample");
         assert_eq!(got_t, exp_t, "ts mismatch at {idx}");
-        assert_eq!(got_v.to_bits(), exp_v.to_bits(), "stream bit mismatch at {idx}");
+        assert_eq!(
+            got_v.to_bits(),
+            exp_v.to_bits(),
+            "stream bit mismatch at {idx}"
+        );
     }
     assert_eq!(dec.next(&mut r).unwrap(), None);
 }
@@ -551,7 +555,9 @@ fn sensor_stream_100k_bit_exact_and_compression_gate() {
 #[test]
 fn seekable_range_equivalence_and_minmax_bins() {
     let n = 5_000usize;
-    let timestamps: Vec<i64> = (0..n).map(|i| 1_700_000_000_000i64 + (i as i64) * 1000).collect();
+    let timestamps: Vec<i64> = (0..n)
+        .map(|i| 1_700_000_000_000i64 + (i as i64) * 1000)
+        .collect();
     let ch0: Vec<f64> = (0..n).map(|i| ((i % 200) as f64) * 0.25 - 10.0).collect();
     let ch1: Vec<f64> = (0..n).map(|i| 100.0 + ((i % 50) as f64) * 0.1).collect();
 
@@ -591,11 +597,21 @@ fn seekable_range_equivalence_and_minmax_bins() {
             .filter(|(_, &t)| t >= t0 && t <= t1)
             .map(|(i, _)| i)
             .collect();
-        assert_eq!(got.timestamps.len(), expected_idx.len(), "range ({t0}, {t1})");
+        assert_eq!(
+            got.timestamps.len(),
+            expected_idx.len(),
+            "range ({t0}, {t1})"
+        );
         for (k, &idx) in expected_idx.iter().enumerate() {
             assert_eq!(got.timestamps[k], full.timestamps[idx]);
-            assert_eq!(got.channels[0][k].to_bits(), full.channels[0][idx].to_bits());
-            assert_eq!(got.channels[1][k].to_bits(), full.channels[1][idx].to_bits());
+            assert_eq!(
+                got.channels[0][k].to_bits(),
+                full.channels[0][idx].to_bits()
+            );
+            assert_eq!(
+                got.channels[1][k].to_bits(),
+                full.channels[1][idx].to_bits()
+            );
         }
 
         // Single-channel range decode must also match exactly.
@@ -657,7 +673,10 @@ fn adversarial_corrupted_archives_return_err_without_panic() {
     // 1. Bad magic
     let mut bad_magic = valid.clone();
     bad_magic[0] = b'X';
-    assert_eq!(SspArchive::open(&bad_magic).unwrap_err(), SeriesError::InvalidMagic);
+    assert_eq!(
+        SspArchive::open(&bad_magic).unwrap_err(),
+        SeriesError::InvalidMagic
+    );
 
     // 2. Corrupted header CRC
     let mut bad_hdr_crc = valid.clone();
@@ -752,7 +771,10 @@ fn adversarial_corrupted_archives_return_err_without_panic() {
     let mut tiny = [0u8; 4];
     let mut enc2 = DeXorEncoderF64::new();
     let mut w2 = SliceBitWriter::new(&mut tiny);
-    assert_eq!(enc2.push(1000, 21.5, &mut w2), Err(SeriesError::BufferTooSmall));
+    assert_eq!(
+        enc2.push(1000, 21.5, &mut w2),
+        Err(SeriesError::BufferTooSmall)
+    );
 
     // 9. Invalid BlockWriter args
     assert_eq!(
@@ -773,7 +795,9 @@ fn adversarial_corrupted_archives_return_err_without_panic() {
 fn stress_noisy_multiscale_and_high_precision_bit_exact_and_flat_meta() {
     let n = 4_096usize;
     let mut rng = Rng64::new(0x9988_7766_5544_3322u64);
-    let ts: Vec<i64> = (0..n).map(|i| 1_735_689_600_000i64 + (i as i64) * 1000).collect();
+    let ts: Vec<i64> = (0..n)
+        .map(|i| 1_735_689_600_000i64 + (i as i64) * 1000)
+        .collect();
 
     // 1. Noisy decimal dp=6 (delta=2..4)
     let mut noisy_dp6 = Vec::with_capacity(n);
@@ -856,7 +880,9 @@ fn stress_noisy_multiscale_and_high_precision_bit_exact_and_flat_meta() {
 fn parallel_pack_decode_and_range_match_serial_bit_for_bit() {
     let n = 10_000usize;
     let mut rng = Rng64::new(0x50A2_A11E_1000_2026u64);
-    let ts: Vec<i64> = (0..n).map(|i| 1_735_689_600_000i64 + (i as i64) * 60_000).collect();
+    let ts: Vec<i64> = (0..n)
+        .map(|i| 1_735_689_600_000i64 + (i as i64) * 60_000)
+        .collect();
 
     let mut ch0 = Vec::with_capacity(n);
     let mut ch1 = Vec::with_capacity(n);
@@ -919,7 +945,9 @@ fn parallel_pack_decode_and_range_match_serial_bit_for_bit() {
 #[test]
 fn bitstream_slice_descriptors_match_blocks_and_redecode() {
     let n = 300usize;
-    let ts: Vec<i64> = (0..n).map(|i| 1_735_689_600_000i64 + (i as i64) * 1000).collect();
+    let ts: Vec<i64> = (0..n)
+        .map(|i| 1_735_689_600_000i64 + (i as i64) * 1000)
+        .collect();
     let ch0: Vec<f64> = (0..n).map(|i| 20.0 + (i as f64) * 0.01).collect();
     let ch1: Vec<f64> = (0..n).map(|i| 65.0 - (i as f64) * 0.1).collect();
     let packed = pack_f64(&ts, &[&ch0, &ch1], 128).unwrap();
@@ -940,7 +968,8 @@ fn bitstream_slice_descriptors_match_blocks_and_redecode() {
     let mut reconstructed_ch1 = Vec::new();
     for s in ch_slices.iter().filter(|d| d.channel_index == 1) {
         let byte_len = (s.bit_len as usize).div_ceil(8);
-        let payload = &raw[(s.payload_byte_offset as usize)..(s.payload_byte_offset as usize) + byte_len];
+        let payload =
+            &raw[(s.payload_byte_offset as usize)..(s.payload_byte_offset as usize) + byte_len];
         reconstructed_ch1.push(f64::from_bits(s.first_value_bits));
         if s.sample_count > 1 {
             let mut r = SliceBitReader::with_bit_len(payload, s.bit_len as u64).unwrap();
@@ -963,8 +992,8 @@ fn bitstream_slice_descriptors_match_blocks_and_redecode() {
 fn simd_kernels_match_scalar_bit_for_bit() {
     use sub_seriespack_core::decimal::{decimal_to_f64, exact_int_at_q_f64, Q_MAX, Q_MIN};
     use sub_seriespack_core::simd::{
-        batch_exact_int_at_q_f64_x8, convert_i64_scaled_f64, crc32c_update_hw,
-        fill_arithmetic_i64, fits_magic_bias_i64, minmax_f64, MAGIC_BIAS_LIMIT_I64,
+        batch_exact_int_at_q_f64_x8, convert_i64_scaled_f64, crc32c_update_hw, fill_arithmetic_i64,
+        fits_magic_bias_i64, minmax_f64, MAGIC_BIAS_LIMIT_I64,
     };
     use sub_seriespack_core::Crc32cHasher;
 
@@ -1245,7 +1274,9 @@ fn crc32c_three_way_pclmul_matches_scalar_across_lengths_alignments_and_chunks()
     }
 
     // 3. Multi-chunk incremental hashing with heterogeneous chunk sizes.
-    let chunk_pattern = [1usize, 7, 13, 383, 384, 385, 1023, 3071, 3072, 3073, 4096, 19];
+    let chunk_pattern = [
+        1usize, 7, 13, 383, 384, 385, 1023, 3071, 3072, 3073, 4096, 19,
+    ];
     let mut h_hw = Crc32cHasher::new();
     let mut h_sc = Crc32cHasher::new();
     let mut pos = 0usize;
@@ -1267,10 +1298,10 @@ fn decode_into_reusable_buffers_preserve_capacity_and_match_allocating_api() {
 
     let n = 6_000usize;
     let mut rng = Rng64::new(0xBEEF_5EED_2026_7777u64);
-    let ts: Vec<i64> = (0..n).map(|i| 1_735_689_600_000i64 + (i as i64) * 1000).collect();
-    let ch0: Vec<f64> = (0..n)
-        .map(|i| 20.0 + ((i % 200) as f64) * 0.01)
+    let ts: Vec<i64> = (0..n)
+        .map(|i| 1_735_689_600_000i64 + (i as i64) * 1000)
         .collect();
+    let ch0: Vec<f64> = (0..n).map(|i| 20.0 + ((i % 200) as f64) * 0.01).collect();
     let ch1: Vec<f64> = (0..n)
         .map(|_| ((rng.next_i64_range(-10_000, 10_000)) as f64) / 1000.0)
         .collect();
@@ -1286,7 +1317,10 @@ fn decode_into_reusable_buffers_preserve_capacity_and_match_allocating_api() {
     for c in 0..2 {
         assert_eq!(reuse.channels[c].len(), n);
         for i in 0..n {
-            assert_eq!(reuse.channels[c][i].to_bits(), expected.channels[c][i].to_bits());
+            assert_eq!(
+                reuse.channels[c][i].to_bits(),
+                expected.channels[c][i].to_bits()
+            );
         }
     }
     let ts_ptr = reuse.timestamps.as_ptr();
@@ -1294,9 +1328,21 @@ fn decode_into_reusable_buffers_preserve_capacity_and_match_allocating_api() {
     let ch1_ptr = reuse.channels[1].as_ptr();
 
     archive.decode_all_f64_into(&mut reuse).unwrap();
-    assert_eq!(reuse.timestamps.as_ptr(), ts_ptr, "timestamps buffer reallocated");
-    assert_eq!(reuse.channels[0].as_ptr(), ch0_ptr, "ch0 buffer reallocated");
-    assert_eq!(reuse.channels[1].as_ptr(), ch1_ptr, "ch1 buffer reallocated");
+    assert_eq!(
+        reuse.timestamps.as_ptr(),
+        ts_ptr,
+        "timestamps buffer reallocated"
+    );
+    assert_eq!(
+        reuse.channels[0].as_ptr(),
+        ch0_ptr,
+        "ch0 buffer reallocated"
+    );
+    assert_eq!(
+        reuse.channels[1].as_ptr(),
+        ch1_ptr,
+        "ch1 buffer reallocated"
+    );
     assert_eq!(reuse.timestamps, expected.timestamps);
 
     // 2. decode_range_f64_into: reuses the same buffers without shrinking/reallocating.
@@ -1306,7 +1352,11 @@ fn decode_into_reusable_buffers_preserve_capacity_and_match_allocating_api() {
     archive
         .decode_range_f64_into(t_start, t_end, &mut reuse)
         .unwrap();
-    assert_eq!(reuse.timestamps.as_ptr(), ts_ptr, "range reallocated timestamps");
+    assert_eq!(
+        reuse.timestamps.as_ptr(),
+        ts_ptr,
+        "range reallocated timestamps"
+    );
     assert_eq!(reuse.channels[0].as_ptr(), ch0_ptr, "range reallocated ch0");
     assert_eq!(reuse.timestamps, expected_range.timestamps);
     for c in 0..2 {
@@ -1331,9 +1381,21 @@ fn decode_into_reusable_buffers_preserve_capacity_and_match_allocating_api() {
     #[cfg(feature = "parallel")]
     {
         archive.decode_all_f64_parallel_into(&mut reuse).unwrap();
-        assert_eq!(reuse.timestamps.as_ptr(), ts_ptr, "parallel_into reallocated timestamps");
-        assert_eq!(reuse.channels[0].as_ptr(), ch0_ptr, "parallel_into reallocated ch0");
-        assert_eq!(reuse.channels[1].as_ptr(), ch1_ptr, "parallel_into reallocated ch1");
+        assert_eq!(
+            reuse.timestamps.as_ptr(),
+            ts_ptr,
+            "parallel_into reallocated timestamps"
+        );
+        assert_eq!(
+            reuse.channels[0].as_ptr(),
+            ch0_ptr,
+            "parallel_into reallocated ch0"
+        );
+        assert_eq!(
+            reuse.channels[1].as_ptr(),
+            ch1_ptr,
+            "parallel_into reallocated ch1"
+        );
         assert_eq!(reuse.timestamps, expected.timestamps);
         for c in 0..2 {
             for i in 0..n {
@@ -1370,7 +1432,9 @@ fn dod_minus_2048_boundary_does_not_collide_with_eof_sentinel() {
     };
 
     // 1. Direct DoD round-trip for every boundary value in -2050..=-2046 and 2046..=2050.
-    let boundary_dods: [i64; 10] = [-2050, -2049, -2048, -2047, -2046, 2046, 2047, 2048, 2049, 2050];
+    let boundary_dods: [i64; 10] = [
+        -2050, -2049, -2048, -2047, -2046, 2046, 2047, 2048, 2049, 2050,
+    ];
     let mut buf = [0u8; 256];
     let mut w = SliceBitWriter::new(&mut buf);
     for &d in &boundary_dods {
@@ -1500,7 +1564,9 @@ fn fma_div_pow10_preserves_signed_zero() {
 
 #[test]
 fn adaptive_binary_xor_roundtrip_pathological_and_high_precision_compression() {
-    use sub_seriespack_core::dexor::{decode_binary_xor_f64_into_slice, encode_binary_xor_f64_block};
+    use sub_seriespack_core::dexor::{
+        decode_binary_xor_f64_into_slice, encode_binary_xor_f64_block,
+    };
     use sub_seriespack_core::{
         SliceBitReader, VecBitWriter, CODEC_BINARY_XOR, CODEC_DEXOR, FLAG_ADAPTIVE_XOR,
     };
@@ -1544,7 +1610,9 @@ fn adaptive_binary_xor_roundtrip_pathological_and_high_precision_compression() {
     // 2. Smooth 53-bit high-precision trajectory triggers adaptive CODEC_BINARY_XOR (< 48 b/val)
     // while decimal sensor channel stays CODEC_DEXOR in the same archive.
     let n = 2048usize;
-    let ts: Vec<i64> = (0..n).map(|i| 1_735_689_600_000i64 + (i as i64) * 1000).collect();
+    let ts: Vec<i64> = (0..n)
+        .map(|i| 1_735_689_600_000i64 + (i as i64) * 1000)
+        .collect();
     let mut hp = Vec::with_capacity(n);
     let mut cur = 47.070_714_159_265_35f64;
     for i in 0..n {
@@ -1676,7 +1744,9 @@ fn single_peek_dexor_positive_negative_and_truncated_eof() {
     // Exercises positive and negative alpha_sign, delta in 1..=5, Case 0 repeats,
     // Case 10 4-wide bursts, Case 110 delta transitions, and Case 1110 q transitions.
     let n = 512usize;
-    let ts: Vec<i64> = (0..n).map(|i| 1_735_689_600_000i64 + (i as i64) * 60_000).collect();
+    let ts: Vec<i64> = (0..n)
+        .map(|i| 1_735_689_600_000i64 + (i as i64) * 60_000)
+        .collect();
     let mut ch_pos = Vec::with_capacity(n);
     let mut ch_neg = Vec::with_capacity(n);
     let mut ch_wide = Vec::with_capacity(n);
@@ -1731,14 +1801,17 @@ fn single_peek_dexor_positive_negative_and_truncated_eof() {
     let single_packed = pack_f64(&ts[..64], &[&ch_pos[..64]], 64).unwrap();
     let single_arch = SspArchive::open(&single_packed).unwrap();
     let meta = single_arch.block_metas()[0];
-    let block_bytes =
-        &single_packed[(meta.byte_offset as usize)..(meta.byte_offset as usize + meta.byte_len as usize)];
+    let block_bytes = &single_packed
+        [(meta.byte_offset as usize)..(meta.byte_offset as usize + meta.byte_len as usize)];
     // Locate channel 0 bit_len field: 24-byte header + ts_bytes + 1-byte codec + 8-byte first_bits.
     let ts_bit_len = u32::from_le_bytes(block_bytes[20..24].try_into().unwrap());
     let ts_byte_len = (ts_bit_len as usize).div_ceil(8);
     let ch_bit_len_off = 24 + ts_byte_len + 1 + 8;
-    let orig_ch_bits =
-        u32::from_le_bytes(block_bytes[ch_bit_len_off..ch_bit_len_off + 4].try_into().unwrap());
+    let orig_ch_bits = u32::from_le_bytes(
+        block_bytes[ch_bit_len_off..ch_bit_len_off + 4]
+            .try_into()
+            .unwrap(),
+    );
     let ch_data_off = ch_bit_len_off + 4;
     for trunc_bits in [0u32, 1, 2, 5, 11, 23, orig_ch_bits - 1] {
         let trunc_bytes = (trunc_bits as usize).div_ceil(8);

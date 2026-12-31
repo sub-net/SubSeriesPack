@@ -130,10 +130,7 @@ impl fmt::Display for GpuError {
                 what,
                 requested,
                 limit,
-            } => write!(
-                f,
-                "{what} ({requested}) exceeds GPU device limit ({limit})"
-            ),
+            } => write!(f, "{what} ({requested}) exceeds GPU device limit ({limit})"),
             Self::NoAdapter => write!(f, "no compatible headless wgpu adapter found"),
             Self::RequestDevice(msg) => write!(f, "failed to request wgpu device: {msg}"),
             Self::BufferMap(msg) => write!(f, "failed to map GPU staging buffer: {msg}"),

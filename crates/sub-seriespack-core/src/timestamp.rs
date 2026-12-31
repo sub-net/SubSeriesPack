@@ -87,7 +87,9 @@ pub fn decode_dod_or_eof<R: BitReader>(inp: &mut R) -> Result<Option<i64>, Serie
         return Ok(None);
     }
     if code > 52 {
-        return Err(SeriesError::CorruptedStream("invalid DoD escape bit length"));
+        return Err(SeriesError::CorruptedStream(
+            "invalid DoD escape bit length",
+        ));
     }
     let bit_len = code + 12;
     let zz = inp.read_bits(bit_len)?;
@@ -106,17 +108,16 @@ pub fn decode_dod<R: BitReader>(inp: &mut R) -> Result<i64, SeriesError> {
 /// Cold escape path for `decode_dod_slice_fast` when 4+ leading ones (`1111` escape code).
 #[cfg(feature = "alloc")]
 #[cold]
-fn decode_dod_escape_fast(
-    inp: &mut SliceBitReader<'_>,
-    peek: u64,
-) -> Result<i64, SeriesError> {
+fn decode_dod_escape_fast(inp: &mut SliceBitReader<'_>, peek: u64) -> Result<i64, SeriesError> {
     inp.consume(10)?;
     let code = ((peek >> 54) & 0x3F) as u8;
     if code == 0 {
         return Err(SeriesError::CorruptedStream("unexpected DoD EOF sentinel"));
     }
     if code > 52 {
-        return Err(SeriesError::CorruptedStream("invalid DoD escape bit length"));
+        return Err(SeriesError::CorruptedStream(
+            "invalid DoD escape bit length",
+        ));
     }
     let bit_len = code + 12;
     let zz = inp.read_bits(bit_len)?;

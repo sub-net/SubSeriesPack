@@ -32,6 +32,41 @@ extern "C" {
 #define SUB_SERIESPACK_TYPE_F64 0
 #define SUB_SERIESPACK_TYPE_F32 1
 
+/* Bounded channel modes and alert rule constants (FLAG_BOUNDED_ALERT = 0x08). */
+#define SUB_SERIESPACK_FLAG_BOUNDED_ALERT 0x08
+#define SUB_SERIESPACK_BOUND_LOSSLESS     0
+#define SUB_SERIESPACK_BOUND_ALERT        1
+#define SUB_SERIESPACK_BOUND_UNIFORM      2
+
+#define SUB_SERIESPACK_AGG_LAST           0
+#define SUB_SERIESPACK_AGG_AVG_OVER_TIME  1
+#define SUB_SERIESPACK_AGG_SUM_OVER_TIME  2
+#define SUB_SERIESPACK_AGG_MIN_OVER_TIME  3
+#define SUB_SERIESPACK_AGG_MAX_OVER_TIME  4
+#define SUB_SERIESPACK_AGG_RATE           5
+
+#define SUB_SERIESPACK_OP_GT              0
+#define SUB_SERIESPACK_OP_GTE             1
+#define SUB_SERIESPACK_OP_LT              2
+#define SUB_SERIESPACK_OP_LTE             3
+
+typedef struct SubSeriesPackChannelBound {
+    uint8_t mode;        /* 0=lossless, 1=alert, 2=uniform */
+    uint8_t has_max_err; /* 0=None (unbounded beyond alerts), 1=Some(max_abs_err) */
+    uint8_t reserved[6];
+    double  max_abs_err;
+} SubSeriesPackChannelBound;
+
+typedef struct SubSeriesPackAlertRule {
+    uint32_t channel_idx;
+    uint8_t  agg_kind;
+    uint8_t  cmp_op;
+    uint8_t  reserved[2];
+    int64_t  window_ms;
+    int64_t  hold_ms;
+    double   threshold;
+} SubSeriesPackAlertRule;
+
 /* Fixed-size opaque state storage (128 bytes, 8-byte aligned) for zero-heap streaming. */
 #define SUB_SERIESPACK_STREAM_STATE_WORDS 16
 
@@ -243,6 +278,57 @@ void sub_seriespack_free_f64(double *buf, size_t len);
 
 /* Release a bin array returned by sub_seriespack_decode_minmax_bins(). NULL is ignored. */
 void sub_seriespack_free_bins(SubSeriesPackMinMaxBin *buf, size_t len);
+
+/*
+ * Pack columnar `f64` series into an SSP1 v1 archive with FLAG_BOUNDED_ALERT and a trailing
+ * ALRT v1 manifest guaranteeing zero false-negative and zero false-positive alert crossings.
+ *
+ * `values` is channel-major (`values[c * sample_count .. (c + 1) * sample_count]`).
+ * `bounds` must have length `channel_count`. `rules` may be NULL only when `rule_count == 0`.
+ * On success, caller owns `*out` (`*out_len` bytes) and frees it via sub_seriespack_free().
+ */
+int32_t sub_seriespack_pack_f64_bounded(
+    const int64_t *timestamps_ms,
+    const double *values,
+    size_t sample_count,
+    uint32_t channel_count,
+    const SubSeriesPackChannelBound *bounds,
+    const SubSeriesPackAlertRule *rules,
+    size_t rule_count,
+    int64_t eval_step_ms,
+    uint32_t block_samples,
+    uint8_t **out,
+    size_t *out_len
+);
+
+/*
+ * Read the trailing ALRT v1 rule list from a FLAG_BOUNDED_ALERT archive.
+ * On success, caller owns `*out_rules` (`*out_rule_count` entries, or NULL when 0) and
+ * frees it via sub_seriespack_free_alert_rules().
+ */
+int32_t sub_seriespack_read_alert_rules(
+    const uint8_t *ssp,
+    size_t ssp_len,
+    SubSeriesPackAlertRule **out_rules,
+    size_t *out_rule_count
+);
+
+/* Release a rule array returned by sub_seriespack_read_alert_rules(). NULL is ignored. */
+void sub_seriespack_free_alert_rules(SubSeriesPackAlertRule *buf, size_t len);
+
+/*
+ * Verify that every alert rule in a FLAG_BOUNDED_ALERT archive yields identical states on
+ * raw and reconstructed samples at `eval_step_ms` and half-phase offset `eval_step_ms / 2`.
+ */
+int32_t sub_seriespack_verify_alerts(
+    const int64_t *timestamps_ms,
+    const double *values,
+    size_t sample_count,
+    uint32_t channel_count,
+    const uint8_t *ssp,
+    size_t ssp_len,
+    int64_t eval_step_ms
+);
 
 #ifdef __cplusplus
 }

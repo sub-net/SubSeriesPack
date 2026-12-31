@@ -306,6 +306,76 @@ static int test_archive_api(void) {
     return 0;
 }
 
+static int test_bounded_api(void) {
+    const size_t n = 256;
+    int64_t *ts = (int64_t *)malloc(n * sizeof(int64_t));
+    double *vals = (double *)malloc(n * sizeof(double));
+    SubSeriesPackChannelBound bound;
+    SubSeriesPackAlertRule rule;
+    uint8_t *ssp = NULL;
+    size_t ssp_len = 0;
+    SubSeriesPackAlertRule *rules_out = NULL;
+    size_t rules_count = 0;
+    int32_t rc;
+    size_t i;
+
+    if (!ts || !vals) {
+        free(ts);
+        free(vals);
+        return 1;
+    }
+    for (i = 0; i < n; ++i) {
+        ts[i] = 1735689600000LL + (int64_t)i * 15000LL;
+        vals[i] = (i >= 100 && i < 130) ? 85.0 : 25.0;
+    }
+    memset(&bound, 0, sizeof(bound));
+    bound.mode = SUB_SERIESPACK_BOUND_ALERT;
+    bound.has_max_err = 0;
+    bound.max_abs_err = 0.0;
+
+    memset(&rule, 0, sizeof(rule));
+    rule.channel_idx = 0;
+    rule.agg_kind = SUB_SERIESPACK_AGG_AVG_OVER_TIME;
+    rule.cmp_op = SUB_SERIESPACK_OP_GT;
+    rule.window_ms = 60000;
+    rule.hold_ms = 30000;
+    rule.threshold = 70.0;
+
+    rc = sub_seriespack_pack_f64_bounded(
+        ts, vals, n, 1, &bound, &rule, 1, 15000, 64, &ssp, &ssp_len);
+    if (rc != SUB_SERIESPACK_OK || !ssp || ssp_len < 40) {
+        fprintf(stderr, "smoke: pack_f64_bounded failed: %s\n", sub_seriespack_error());
+        free(ts);
+        free(vals);
+        return 1;
+    }
+    rc = sub_seriespack_read_alert_rules(ssp, ssp_len, &rules_out, &rules_count);
+    if (rc != SUB_SERIESPACK_OK || rules_count != 1 || !rules_out ||
+        rules_out[0].threshold != 70.0) {
+        fprintf(stderr, "smoke: read_alert_rules failed: %s\n", sub_seriespack_error());
+        sub_seriespack_free_alert_rules(rules_out, rules_count);
+        sub_seriespack_free(ssp, ssp_len);
+        free(ts);
+        free(vals);
+        return 1;
+    }
+    sub_seriespack_free_alert_rules(rules_out, rules_count);
+
+    rc = sub_seriespack_verify_alerts(ts, vals, n, 1, ssp, ssp_len, 15000);
+    if (rc != SUB_SERIESPACK_OK) {
+        fprintf(stderr, "smoke: verify_alerts failed: %s\n", sub_seriespack_error());
+        sub_seriespack_free(ssp, ssp_len);
+        free(ts);
+        free(vals);
+        return 1;
+    }
+
+    sub_seriespack_free(ssp, ssp_len);
+    free(ts);
+    free(vals);
+    return 0;
+}
+
 int main(void) {
     const char *ver = sub_seriespack_version();
     if (!ver || strcmp(ver, SUB_SERIESPACK_VERSION_STRING) != 0) {
@@ -320,12 +390,16 @@ int main(void) {
     if (test_archive_api() != 0) {
         return 1;
     }
+    if (test_bounded_api() != 0) {
+        return 1;
+    }
 
     /* Freeing NULL is always a safe no-op. */
     sub_seriespack_free(NULL, 0);
     sub_seriespack_free_i64(NULL, 0);
     sub_seriespack_free_f64(NULL, 0);
     sub_seriespack_free_bins(NULL, 0);
+    sub_seriespack_free_alert_rules(NULL, 0);
 
     printf("smoke_c_ffi: PASS\n");
     return 0;

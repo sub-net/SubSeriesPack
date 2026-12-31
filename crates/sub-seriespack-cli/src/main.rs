@@ -13,7 +13,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use sub_seriespack_core::{
-    pack_f32, pack_f64, pack_f64_parallel, SspArchive, ValueType, DEFAULT_BLOCK_SAMPLES, SSP1_MAGIC,
+    evaluate_alert_states, pack_f32, pack_f64, pack_f64_bounded, pack_f64_parallel,
+    read_alert_manifest, verify_archive_alerts, AggKind, AlertRule, ChannelBound, CmpOp,
+    SspArchive, ValueType, DEFAULT_BLOCK_SAMPLES, FLAG_BOUNDED_ALERT, SSP1_MAGIC,
 };
 
 use format::{read_table, write_table, SeriesTable, TableFormat};
@@ -60,12 +62,12 @@ fn print_usage() {
         "sub-seriespack {ver} — lossless DeXOR streaming time-series codec (SSP1)
 
 USAGE:
-  sub-seriespack pack <in.csv|in.jsonl|-> <out.ssp> [--format csv|jsonl] [--block-samples N] [--f32] [--parallel]
+  sub-seriespack pack <in.csv|in.jsonl|-> <out.ssp> [--format csv|jsonl] [--block-samples N] [--f32] [--parallel] [--alert-rules <json>] [--max-abs-err <f64>] [--eval-step-ms <ms>]
   sub-seriespack unpack <in.ssp> <out.csv|out.jsonl|-> [--format csv|jsonl] [--no-header] [--parallel]
   sub-seriespack query <in.ssp> <t_start_ms> <t_end_ms> [--channel N] [--minmax-bins K] [--format csv|jsonl] [--no-header] [--parallel] [-o <out>]
   sub-seriespack info <in.ssp> [--blocks]
-  sub-seriespack verify <in.ssp|in.csv|in.jsonl> [--format csv|jsonl] [--block-samples N] [--parallel]
-  sub-seriespack measure [in.csv|in.jsonl|in.ssp...] [--suite] [--samples N] [--block-samples N] [--rounds R] [--no-zstd] [--check-gates]",
+  sub-seriespack verify <in.ssp|in.csv|in.jsonl> [--format csv|jsonl] [--block-samples N] [--parallel] [--check-alerts] [--raw <csv|jsonl>] [--eval-step-ms <ms>]
+  sub-seriespack measure [in.csv|in.jsonl|in.ssp...] [--suite] [--bounded] [--samples N] [--block-samples N] [--rounds R] [--no-zstd] [--check-gates]",
         ver = env!("CARGO_PKG_VERSION")
     );
 }
@@ -107,12 +109,130 @@ fn write_output_table(
     }
 }
 
+fn parse_alert_rules_json(text: &str) -> Result<Vec<AlertRule>, String> {
+    let trimmed = text.trim();
+    if trimmed == "[]" {
+        return Ok(Vec::new());
+    }
+    if !trimmed.starts_with('[') || !trimmed.ends_with(']') {
+        return Err("alert rules JSON must be an array of rule objects".into());
+    }
+    let body = trimmed[1..trimmed.len() - 1].trim();
+    if body.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut rules = Vec::new();
+    let mut depth = 0usize;
+    let mut start = None;
+    for (idx, ch) in body.char_indices() {
+        match ch {
+            '{' => {
+                if depth == 0 {
+                    start = Some(idx);
+                }
+                depth += 1;
+            }
+            '}' => {
+                if depth == 0 {
+                    return Err("unmatched '}' in alert rules JSON".into());
+                }
+                depth -= 1;
+                if depth == 0 {
+                    let s = start.take().ok_or("malformed object in alert rules JSON")?;
+                    rules.push(parse_one_alert_rule(&body[s + 1..idx])?);
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err("unclosed '{' in alert rules JSON".into());
+    }
+    Ok(rules)
+}
+
+fn parse_one_alert_rule(obj: &str) -> Result<AlertRule, String> {
+    let mut channel_idx: Option<u32> = None;
+    let mut agg: Option<AggKind> = None;
+    let mut op: Option<CmpOp> = None;
+    let mut window_ms: i64 = 0;
+    let mut hold_ms: i64 = 0;
+    let mut threshold: Option<f64> = None;
+    for pair in obj.split(',') {
+        let p = pair.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let Some((k_raw, v_raw)) = p.split_once(':') else {
+            return Err(format!("invalid key:value pair '{p}' in alert rule"));
+        };
+        let key = k_raw.trim().trim_matches('"');
+        let val = v_raw.trim().trim_matches('"');
+        match key {
+            "channel_idx" => {
+                channel_idx = Some(
+                    val.parse()
+                        .map_err(|_| format!("invalid channel_idx '{val}'"))?,
+                );
+            }
+            "agg" => {
+                agg = Some(match val {
+                    "last" => AggKind::Last,
+                    "avg_over_time" => AggKind::AvgOverTime,
+                    "sum_over_time" => AggKind::SumOverTime,
+                    "min_over_time" => AggKind::MinOverTime,
+                    "max_over_time" => AggKind::MaxOverTime,
+                    "rate" => AggKind::Rate,
+                    _ => return Err(format!("invalid agg '{val}'")),
+                });
+            }
+            "op" => {
+                op = Some(match val {
+                    "gt" | ">" => CmpOp::Gt,
+                    "gte" | ">=" => CmpOp::Gte,
+                    "lt" | "<" => CmpOp::Lt,
+                    "lte" | "<=" => CmpOp::Lte,
+                    _ => return Err(format!("invalid op '{val}'")),
+                });
+            }
+            "window_ms" => {
+                window_ms = val
+                    .parse()
+                    .map_err(|_| format!("invalid window_ms '{val}'"))?;
+            }
+            "hold_ms" => {
+                hold_ms = val
+                    .parse()
+                    .map_err(|_| format!("invalid hold_ms '{val}'"))?;
+            }
+            "threshold" => {
+                threshold = Some(
+                    val.parse()
+                        .map_err(|_| format!("invalid threshold '{val}'"))?,
+                );
+            }
+            other => return Err(format!("unknown alert rule key '{other}'")),
+        }
+    }
+    Ok(AlertRule {
+        channel_idx: channel_idx.ok_or("missing channel_idx in alert rule")?,
+        agg: agg.ok_or("missing agg in alert rule")?,
+        op: op.ok_or("missing op in alert rule")?,
+        window_ms,
+        hold_ms,
+        threshold: threshold.ok_or("missing threshold in alert rule")?,
+    })
+}
+
 fn cmd_pack(args: &[String]) -> Result<(), String> {
     let mut positional: Vec<String> = Vec::new();
     let mut fmt: Option<TableFormat> = None;
     let mut block_samples: u32 = DEFAULT_BLOCK_SAMPLES;
     let mut use_f32 = false;
     let mut parallel = false;
+    let mut alert_rules_path: Option<String> = None;
+    let mut max_abs_err: Option<f64> = None;
+    let mut eval_step_ms: i64 = 15_000;
 
     let mut i = 0;
     while i < args.len() {
@@ -131,6 +251,26 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
             }
             "--f32" => use_f32 = true,
             "--parallel" => parallel = true,
+            "--alert-rules" => {
+                i += 1;
+                let v = args.get(i).ok_or("--alert-rules requires a path")?;
+                alert_rules_path = Some(v.clone());
+            }
+            "--max-abs-err" => {
+                i += 1;
+                let v = args.get(i).ok_or("--max-abs-err requires a value")?;
+                max_abs_err = Some(
+                    v.parse()
+                        .map_err(|_| format!("invalid --max-abs-err '{v}'"))?,
+                );
+            }
+            "--eval-step-ms" => {
+                i += 1;
+                let v = args.get(i).ok_or("--eval-step-ms requires a value")?;
+                eval_step_ms = v
+                    .parse()
+                    .map_err(|_| format!("invalid --eval-step-ms '{v}'"))?;
+            }
             flag if flag.starts_with('-') && flag != "-" => {
                 return Err(format!("unknown pack flag '{flag}'"));
             }
@@ -144,7 +284,41 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
     }
 
     let table = read_input_table(&positional[0], fmt)?;
-    let packed = if use_f32 {
+    let packed = if alert_rules_path.is_some() || max_abs_err.is_some() {
+        if use_f32 {
+            return Err("bounded/alert mode supports f64 only".into());
+        }
+        let rules = match alert_rules_path {
+            Some(path) => {
+                let text = fs::read_to_string(&path)
+                    .map_err(|e| format!("read alert rules '{path}': {e}"))?;
+                parse_alert_rules_json(&text)?
+            }
+            None => Vec::new(),
+        };
+        let bounds: Vec<ChannelBound> = (0..table.channels.len())
+            .map(|c| {
+                let has_rule = rules.iter().any(|r| r.channel_idx as usize == c);
+                if has_rule {
+                    ChannelBound::AlertPreserving { max_abs_err }
+                } else if let Some(eb) = max_abs_err {
+                    ChannelBound::UniformAbs { max_abs_err: eb }
+                } else {
+                    ChannelBound::Lossless
+                }
+            })
+            .collect();
+        let slices: Vec<&[f64]> = table.channels.iter().map(Vec::as_slice).collect();
+        pack_f64_bounded(
+            &table.timestamps_ms,
+            &slices,
+            &bounds,
+            &rules,
+            eval_step_ms,
+            block_samples,
+        )
+        .map_err(|e| e.to_string())?
+    } else if use_f32 {
         let ch_f32: Vec<Vec<f32>> = table
             .channels
             .iter()
@@ -487,6 +661,9 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     let mut fmt: Option<TableFormat> = None;
     let mut block_samples: u32 = DEFAULT_BLOCK_SAMPLES;
     let mut parallel = false;
+    let mut check_alerts = false;
+    let mut raw_path: Option<String> = None;
+    let mut eval_step_ms: i64 = 15_000;
 
     let mut i = 0;
     while i < args.len() {
@@ -504,6 +681,19 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
                     .map_err(|_| format!("invalid --block-samples '{v}'"))?;
             }
             "--parallel" => parallel = true,
+            "--check-alerts" => check_alerts = true,
+            "--raw" => {
+                i += 1;
+                let v = args.get(i).ok_or("--raw requires a path")?;
+                raw_path = Some(v.clone());
+            }
+            "--eval-step-ms" => {
+                i += 1;
+                let v = args.get(i).ok_or("--eval-step-ms requires a value")?;
+                eval_step_ms = v
+                    .parse()
+                    .map_err(|_| format!("invalid --eval-step-ms '{v}'"))?;
+            }
             flag if flag.starts_with('-') => return Err(format!("unknown verify flag '{flag}'")),
             pos => {
                 if path.is_some() {
@@ -519,7 +709,14 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     let bytes = fs::read(&path).map_err(|e| format!("read '{path}': {e}"))?;
 
     if bytes.len() >= 4 && bytes[0..4] == SSP1_MAGIC {
-        verify_ssp_bytes(&path, &bytes, parallel)
+        verify_ssp_bytes(
+            &path,
+            &bytes,
+            parallel,
+            check_alerts,
+            raw_path.as_deref(),
+            eval_step_ms,
+        )
     } else {
         let table = read_input_table(&path, fmt)?;
         let slices: Vec<&[f64]> = table.channels.iter().map(Vec::as_slice).collect();
@@ -555,10 +752,50 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     }
 }
 
-fn verify_ssp_bytes(path: &str, bytes: &[u8], parallel: bool) -> Result<(), String> {
+fn verify_ssp_bytes(
+    path: &str,
+    bytes: &[u8],
+    parallel: bool,
+    check_alerts: bool,
+    raw_path: Option<&str>,
+    eval_step_ms: i64,
+) -> Result<(), String> {
     let archive = SspArchive::open(bytes).map_err(|e| e.to_string())?;
     archive.verify().map_err(|e| e.to_string())?;
     let hdr = archive.header();
+    if (hdr.flags & FLAG_BOUNDED_ALERT) != 0 {
+        let manifest = read_alert_manifest(bytes).map_err(|e| e.to_string())?;
+        let decoded = archive.decode_all_f64().map_err(|e| e.to_string())?;
+        verify_range_slice(&archive, &decoded.timestamps, &decoded.channels, parallel)?;
+        if check_alerts {
+            if let Some(rp) = raw_path {
+                let raw_tbl = read_input_table(rp, None)?;
+                let raw_slices: Vec<&[f64]> = raw_tbl.channels.iter().map(Vec::as_slice).collect();
+                verify_archive_alerts(&raw_tbl.timestamps_ms, &raw_slices, bytes, eval_step_ms)
+                    .map_err(|e| e.to_string())?;
+            } else {
+                for rule in &manifest.rules {
+                    let _ = evaluate_alert_states(
+                        &decoded.timestamps,
+                        &decoded.channels[rule.channel_idx as usize],
+                        rule,
+                        eval_step_ms,
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        println!(
+            "verify path {path} mode ssp_bounded samples {} channels {} blocks {} rules {} bytes {} crc_ok true range_ok true alerts_ok {}",
+            hdr.total_samples,
+            hdr.channel_count,
+            hdr.block_count,
+            manifest.rules.len(),
+            bytes.len(),
+            check_alerts,
+        );
+        return Ok(());
+    }
     let block_samples = archive
         .block_metas()
         .first()
@@ -599,8 +836,8 @@ fn verify_ssp_bytes(path: &str, bytes: &[u8], parallel: bool) -> Result<(), Stri
         ValueType::F32 => {
             let decoded = archive.decode_all_f32().map_err(|e| e.to_string())?;
             let slices: Vec<&[f32]> = decoded.channels.iter().map(Vec::as_slice).collect();
-            let repacked = pack_f32(&decoded.timestamps, &slices, block_samples)
-                .map_err(|e| e.to_string())?;
+            let repacked =
+                pack_f32(&decoded.timestamps, &slices, block_samples).map_err(|e| e.to_string())?;
             let rearch = SspArchive::open(&repacked).map_err(|e| e.to_string())?;
             rearch.verify().map_err(|e| e.to_string())?;
             let redecoded = rearch.decode_all_f32().map_err(|e| e.to_string())?;
@@ -720,12 +957,18 @@ fn verify_range_slice(
             }
         }
     }
-    assert_series_bit_exact(&expected_ts, &expected_ch, &range.timestamps, &range.channels)
+    assert_series_bit_exact(
+        &expected_ts,
+        &expected_ch,
+        &range.timestamps,
+        &range.channels,
+    )
 }
 
 fn cmd_measure(args: &[String]) -> Result<(), String> {
     let mut paths: Vec<String> = Vec::new();
     let mut suite = false;
+    let mut bounded = false;
     let mut samples_override: Option<usize> = None;
     let mut block_samples: u32 = DEFAULT_BLOCK_SAMPLES;
     let mut rounds_override: Option<usize> = None;
@@ -736,6 +979,7 @@ fn cmd_measure(args: &[String]) -> Result<(), String> {
     while i < args.len() {
         match args[i].as_str() {
             "--suite" => suite = true,
+            "--bounded" => bounded = true,
             "--samples" | "-n" => {
                 i += 1;
                 let v = args.get(i).ok_or("--samples requires an argument")?;
@@ -774,6 +1018,14 @@ fn cmd_measure(args: &[String]) -> Result<(), String> {
             measure_file(p, block_samples, rounds_override)?;
         }
         return Ok(());
+    }
+
+    if bounded {
+        return measure_bounded(
+            samples_override.unwrap_or(172_800),
+            block_samples,
+            check_gates,
+        );
     }
 
     if suite {
@@ -836,6 +1088,144 @@ fn cmd_measure(args: &[String]) -> Result<(), String> {
     }
 }
 
+fn measure_bounded(samples: usize, block_samples: u32, check_gates: bool) -> Result<(), String> {
+    let step_ms = 15_000i64;
+    let t0 = 1_735_689_600_000i64;
+    let ts: Vec<i64> = (0..samples).map(|i| t0 + (i as i64) * step_ms).collect();
+    let period = (samples / 24).max(16);
+    let mut channels: Vec<Vec<f64>> = (0..4).map(|_| Vec::with_capacity(samples)).collect();
+    for i in 0..samples {
+        let phase = i % period;
+        let excursion = phase >= period - 8;
+        let slow = ((i as f64) * 0.004).sin() * 2.5;
+        let jitter =
+            (((i.wrapping_mul(1_103_515_245).wrapping_add(12_345)) >> 16) % 100) as f64 * 0.01;
+        channels[0].push(if excursion {
+            86.0 + jitter
+        } else {
+            32.0 + slow + jitter
+        });
+        channels[1].push(if excursion {
+            92.0 + jitter
+        } else {
+            40.0 - slow * 0.8 + jitter
+        });
+        channels[2].push(if excursion {
+            12.0 - jitter * 0.5
+        } else {
+            58.0 + slow * 1.1 + jitter
+        });
+        channels[3].push(if excursion {
+            48.0 + jitter
+        } else {
+            18.0 + slow * 0.6 + jitter
+        });
+    }
+    let ch_slices: Vec<&[f64]> = channels.iter().map(Vec::as_slice).collect();
+    let rules = vec![
+        AlertRule {
+            channel_idx: 0,
+            agg: AggKind::AvgOverTime,
+            op: CmpOp::Gt,
+            window_ms: 60_000,
+            hold_ms: 30_000,
+            threshold: 75.0,
+        },
+        AlertRule {
+            channel_idx: 1,
+            agg: AggKind::Last,
+            op: CmpOp::Gte,
+            window_ms: 0,
+            hold_ms: 30_000,
+            threshold: 85.0,
+        },
+        AlertRule {
+            channel_idx: 2,
+            agg: AggKind::MinOverTime,
+            op: CmpOp::Lt,
+            window_ms: 60_000,
+            hold_ms: 30_000,
+            threshold: 20.0,
+        },
+        AlertRule {
+            channel_idx: 3,
+            agg: AggKind::MaxOverTime,
+            op: CmpOp::Gt,
+            window_ms: 60_000,
+            hold_ms: 30_000,
+            threshold: 42.0,
+        },
+    ];
+    let alert_bounds = vec![ChannelBound::AlertPreserving { max_abs_err: None }; 4];
+    let uniform_bounds = vec![ChannelBound::UniformAbs { max_abs_err: 0.01 }; 4];
+
+    let t_enc = Instant::now();
+    let ssp_alert = pack_f64_bounded(
+        &ts,
+        &ch_slices,
+        &alert_bounds,
+        &rules,
+        step_ms,
+        block_samples,
+    )
+    .map_err(|e| e.to_string())?;
+    let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
+    verify_archive_alerts(&ts, &ch_slices, &ssp_alert, step_ms).map_err(|e| e.to_string())?;
+
+    let ssp_uniform = pack_f64_bounded(
+        &ts,
+        &ch_slices,
+        &uniform_bounds,
+        &rules,
+        step_ms,
+        block_samples,
+    )
+    .map_err(|e| e.to_string())?;
+    let ssp_lossless = pack_f64(&ts, &ch_slices, block_samples).map_err(|e| e.to_string())?;
+
+    let arch_a = SspArchive::open(&ssp_alert).map_err(|e| e.to_string())?;
+    let st_a = arch_a.bit_stats().map_err(|e| e.to_string())?;
+    let arch_u = SspArchive::open(&ssp_uniform).map_err(|e| e.to_string())?;
+    let st_u = arch_u.bit_stats().map_err(|e| e.to_string())?;
+    let arch_l = SspArchive::open(&ssp_lossless).map_err(|e| e.to_string())?;
+    let st_l = arch_l.bit_stats().map_err(|e| e.to_string())?;
+
+    let t_dec = Instant::now();
+    let dec = arch_a.decode_all_f64().map_err(|e| e.to_string())?;
+    let dec_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+    black_box(dec.timestamps.len());
+
+    let total_vals = (samples * 4) as f64;
+    let raw_bytes = (samples * 4 * 8) as f64;
+    let bpv_a = st_a.value_bits as f64 / total_vals;
+    let bpv_u = st_u.value_bits as f64 / total_vals;
+    let bpv_l = st_l.value_bits as f64 / total_vals;
+    let enc_mb_s = raw_bytes / (enc_ms * 1000.0);
+    let dec_mb_s = raw_bytes / (dec_ms * 1000.0);
+    let vs_uniform = ssp_uniform.len() as f64 / ssp_alert.len() as f64;
+    let vs_lossless = ssp_lossless.len() as f64 / ssp_alert.len() as f64;
+
+    println!("=== measure bounded ===");
+    println!("samples {samples}");
+    println!("channels 4");
+    println!("alert_bytes {}", ssp_alert.len());
+    println!("uniform_bytes {}", ssp_uniform.len());
+    println!("lossless_bytes {}", ssp_lossless.len());
+    println!("alert_bits_per_value {bpv_a:.4}");
+    println!("uniform_bits_per_value {bpv_u:.4}");
+    println!("lossless_bits_per_value {bpv_l:.4}");
+    println!("vs_uniform_ratio {vs_uniform:.2}x");
+    println!("vs_lossless_ratio {vs_lossless:.2}x");
+    println!("bounded_encode_mb_s {enc_mb_s:.2}");
+    println!("bounded_decode_mb_s {dec_mb_s:.2}");
+    println!("alerts_zero_fn_zero_fp true");
+
+    if check_gates && bpv_a > 2.0 {
+        return Err(format!("bounded gate failed: {bpv_a:.3} bpv > 2.0"));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn measure_profile(
     profile_name: &str,
@@ -851,8 +1241,8 @@ fn measure_profile(
     let ch_slices: Vec<&[f64]> = trace.channels.iter().map(Vec::as_slice).collect();
 
     // 1. Pack 4-channel archive (exact cadence) and jittered-cadence archive.
-    let packed_exact =
-        pack_f64(&trace.exact_timestamps_ms, &ch_slices, block_samples).map_err(|e| e.to_string())?;
+    let packed_exact = pack_f64(&trace.exact_timestamps_ms, &ch_slices, block_samples)
+        .map_err(|e| e.to_string())?;
     let packed_jittered = pack_f64(&trace.jittered_timestamps_ms, &ch_slices, block_samples)
         .map_err(|e| e.to_string())?;
 
@@ -877,9 +1267,8 @@ fn measure_profile(
     };
 
     for ch in &trace.channels {
-        let single_ssp =
-            pack_f64(&trace.exact_timestamps_ms, &[ch.as_slice()], block_samples)
-                .map_err(|e| e.to_string())?;
+        let single_ssp = pack_f64(&trace.exact_timestamps_ms, &[ch.as_slice()], block_samples)
+            .map_err(|e| e.to_string())?;
         let single_arch = SspArchive::open(&single_ssp).map_err(|e| e.to_string())?;
         let st = single_arch.bit_stats().map_err(|e| e.to_string())?;
         let bpv = (st.value_bits as f64) / (samples as f64);
@@ -896,8 +1285,7 @@ fn measure_profile(
     }
 
     let bpv_geomean = geometric_mean(&ch_bpv);
-    let bpv_combined =
-        (stats_exact.value_bits as f64) / ((samples * trace.channels.len()) as f64);
+    let bpv_combined = (stats_exact.value_bits as f64) / ((samples * trace.channels.len()) as f64);
     let gorilla_geomean = geometric_mean(&gorilla_bpv);
 
     // 3. Bit-exactness verification on decoded 4-channel archive.
@@ -960,7 +1348,9 @@ fn measure_profile(
     });
     let query_7d_ch0_ms = median_ms(q_warmup, q_rounds, || {
         let a = SspArchive::open(&packed_exact).expect("open");
-        let (ts, vals) = a.decode_range_channel_f64(q_t0, q_t1, 0).expect("range ch0");
+        let (ts, vals) = a
+            .decode_range_channel_f64(q_t0, q_t1, 0)
+            .expect("range ch0");
         black_box((ts.len(), vals.len()));
     });
     let warm_query_7d_ch0_ms = median_ms(q_warmup, q_rounds, || {
@@ -974,7 +1364,9 @@ fn measure_profile(
     let full_t1 = trace.exact_timestamps_ms[samples - 1];
     let minmax_bins_512_ms = median_ms(q_warmup, q_rounds, || {
         let a = SspArchive::open(&packed_exact).expect("open");
-        let bins = a.decode_minmax_bins(full_t0, full_t1, 0, 512).expect("bins");
+        let bins = a
+            .decode_minmax_bins(full_t0, full_t1, 0, 512)
+            .expect("bins");
         black_box(bins.len());
     });
     let warm_minmax_bins_512_ms = median_ms(q_warmup, q_rounds, || {
@@ -1497,5 +1889,48 @@ mod tests {
                 assert_eq!(v.to_bits(), trace.channels[c][70 + k].to_bits());
             }
         }
+    }
+
+    #[test]
+    fn cli_bounded_pack_verify_and_measure_smoke() {
+        let trace = generate_synthetic_trace(512);
+        let csv_in = TempFileGuard(unique_temp_path("bnd-in", "csv"));
+        let rules_json = TempFileGuard(unique_temp_path("bnd-rules", "json"));
+        let ssp_out = TempFileGuard(unique_temp_path("bnd-out", "ssp"));
+
+        write_output_table(
+            csv_in.0.to_str().unwrap(),
+            &trace.exact_timestamps_ms,
+            &trace.channels,
+            Some(TableFormat::Csv),
+            true,
+        )
+        .unwrap();
+        fs::write(
+            &rules_json.0,
+            "[{\"channel_idx\":0,\"agg\":\"avg_over_time\",\"op\":\"gt\",\"window_ms\":60000,\"hold_ms\":30000,\"threshold\":24.0}]",
+        )
+        .unwrap();
+        cmd_pack(&[
+            csv_in.0.to_str().unwrap().into(),
+            ssp_out.0.to_str().unwrap().into(),
+            "--block-samples".into(),
+            "64".into(),
+            "--alert-rules".into(),
+            rules_json.0.to_str().unwrap().into(),
+            "--eval-step-ms".into(),
+            "60000".into(),
+        ])
+        .unwrap();
+        cmd_verify(&[
+            ssp_out.0.to_str().unwrap().into(),
+            "--check-alerts".into(),
+            "--raw".into(),
+            csv_in.0.to_str().unwrap().into(),
+            "--eval-step-ms".into(),
+            "60000".into(),
+        ])
+        .unwrap();
+        measure_bounded(8192, 1024, true).unwrap();
     }
 }

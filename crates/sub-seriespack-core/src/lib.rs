@@ -34,6 +34,8 @@ pub mod wire;
 
 #[cfg(feature = "alloc")]
 pub mod archive;
+#[cfg(feature = "alloc")]
+pub mod bounded;
 
 // Re-export primary public API at crate root for ergonomic consumption.
 pub use bits::{BitReader, BitWriter, SliceBitReader, SliceBitWriter};
@@ -49,24 +51,34 @@ pub use timestamp::{
     zigzag_encode_i64, TimestampDecoder, TimestampEncoder,
 };
 pub use wire::{
-    BlockMeta, SspHeader, ValueType, CODEC_BINARY_XOR, CODEC_DEXOR, DEFAULT_BLOCK_SAMPLES,
-    FLAG_ADAPTIVE_XOR, FLAG_HAS_FOOTER_INDEX, FLAG_MULTI_CHANNEL, MAX_BLOCK_SAMPLES, MAX_CHANNELS,
-    MIN_BLOCK_SAMPLES, SSP1_HEADER_LEN, SSP1_MAGIC, SSP1_VERSION,
+    BlockMeta, SspHeader, ValueType, CODEC_ALERT_BOUNDED, CODEC_BINARY_XOR, CODEC_DEXOR,
+    CODEC_UNIFORM_BOUNDED, DEFAULT_BLOCK_SAMPLES, FLAG_ADAPTIVE_XOR, FLAG_BOUNDED_ALERT,
+    FLAG_HAS_FOOTER_INDEX, FLAG_MULTI_CHANNEL, MAX_BLOCK_SAMPLES, MAX_CHANNELS, MIN_BLOCK_SAMPLES,
+    SSP1_HEADER_LEN, SSP1_MAGIC, SSP1_VERSION,
 };
 
+#[cfg(feature = "parallel")]
+pub use archive::pack_f64_parallel;
 #[cfg(feature = "alloc")]
 pub use archive::{
     flatten_minmax_bins, pack_f32, pack_f64, ArchiveBitStats, BlockChannelSlice, BlockReader,
     BlockTsSlice, BlockWriter, DecodedSeriesF32, DecodedSeriesF64, MinMaxBin, SspArchive,
 };
-#[cfg(feature = "parallel")]
-pub use archive::pack_f64_parallel;
 #[cfg(feature = "alloc")]
 pub use bits::VecBitWriter;
+#[cfg(feature = "alloc")]
+pub use bounded::{
+    evaluate_alert_states, pack_f64_bounded, read_alert_manifest, verify_archive_alerts, AggKind,
+    AlertManifest, AlertRule, AlertState, ChannelBound, ChannelSpec, CmpOp, ALRT_CHANNEL_SPEC_LEN,
+    ALRT_HEADER_LEN, ALRT_MAGIC, ALRT_RULE_LEN, ALRT_VERSION, CHANNEL_MODE_ALERT,
+    CHANNEL_MODE_LOSSLESS, CHANNEL_MODE_UNIFORM, MAX_ALERT_RULES, MAX_REPAIR_PASSES,
+};
 #[cfg(feature = "alloc")]
 pub use wire::BlockIndexEntry;
 
 // Verify FFI fixed-buffer streaming helper states fit within <= 104 B (leaving >= 24 B for C ABI
-// wrapper metadata inside the 128-byte opaque struct).
+// wrapper metadata inside the 128-byte opaque struct) and core streaming types stay <= 128 B.
 const _: () = assert!(core::mem::size_of::<FixedBufStreamStateF64>() <= 104);
 const _: () = assert!(core::mem::size_of::<FixedBufDecodeStateF64>() <= 104);
+const _: () = assert!(core::mem::size_of::<DeXorEncoderF64>() <= 128);
+const _: () = assert!(core::mem::size_of::<DeXorDecoderF64>() <= 128);

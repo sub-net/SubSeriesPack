@@ -7,7 +7,8 @@
 
 use js_sys::{Array, Float64Array, Object, Reflect};
 use sub_seriespack_core::{
-    flatten_minmax_bins, pack_f64, SeriesError, SspArchive, ValueType, DEFAULT_BLOCK_SAMPLES,
+    flatten_minmax_bins, pack_f64, read_alert_manifest, SeriesError, SspArchive, ValueType,
+    CHANNEL_MODE_ALERT, CHANNEL_MODE_UNIFORM, DEFAULT_BLOCK_SAMPLES,
 };
 use wasm_bindgen::prelude::*;
 
@@ -261,11 +262,7 @@ pub fn encode_multichannel_f64(
 /// `{ timestamps: Float64Array, values: Float64Array, channels: Float64Array[], channel_count: number }`
 /// where `values` aliases channel 0 for single-channel ergonomics.
 #[wasm_bindgen]
-pub fn decode_range_f64(
-    ssp: &[u8],
-    t_start_ms: f64,
-    t_end_ms: f64,
-) -> Result<JsValue, JsValue> {
+pub fn decode_range_f64(ssp: &[u8], t_start_ms: f64, t_end_ms: f64) -> Result<JsValue, JsValue> {
     let decoded = decode_range_f64_inner(ssp, t_start_ms, t_end_ms).map_err(to_js_error)?;
     let obj = Object::new();
     let ts_arr = Float64Array::from(decoded.timestamps.as_slice());
@@ -400,6 +397,56 @@ pub fn archive_info(ssp: &[u8]) -> Result<JsValue, JsValue> {
     Ok(obj.into())
 }
 
+/// Pure-Rust inner implementation of [`read_alert_manifest_json`].
+pub fn read_alert_manifest_json_inner(ssp: &[u8]) -> Result<String, String> {
+    let manifest = read_alert_manifest(ssp).map_err(|e| e.to_string())?;
+    let mut channels_json = String::from("[");
+    for (i, ch) in manifest.channel_specs.iter().enumerate() {
+        if i > 0 {
+            channels_json.push(',');
+        }
+        let mode_str = match ch.mode {
+            CHANNEL_MODE_ALERT => "alert",
+            CHANNEL_MODE_UNIFORM => "uniform",
+            _ => "lossless",
+        };
+        channels_json.push_str(&format!(
+            "{{\"mode\":\"{mode_str}\",\"max_abs_err\":{}}}",
+            ch.max_abs_err
+        ));
+    }
+    channels_json.push(']');
+
+    let mut rules_json = String::from("[");
+    for (i, r) in manifest.rules.iter().enumerate() {
+        if i > 0 {
+            rules_json.push(',');
+        }
+        rules_json.push_str(&format!(
+            "{{\"channel_idx\":{},\"agg\":\"{}\",\"op\":\"{}\",\"window_ms\":{},\"hold_ms\":{},\"threshold\":{}}}",
+            r.channel_idx,
+            r.agg.as_str(),
+            r.op.as_str(),
+            r.window_ms,
+            r.hold_ms,
+            r.threshold
+        ));
+    }
+    rules_json.push(']');
+
+    Ok(format!(
+        "{{\"channel_count\":{},\"rule_count\":{},\"channels\":{channels_json},\"rules\":{rules_json}}}",
+        manifest.channel_specs.len(),
+        manifest.rules.len()
+    ))
+}
+
+/// Return active channel bounds and alert rules from a `FLAG_BOUNDED_ALERT` archive as JSON.
+#[wasm_bindgen]
+pub fn read_alert_manifest_json(ssp: &[u8]) -> Result<String, JsValue> {
+    read_alert_manifest_json_inner(ssp).map_err(to_js_error)
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
@@ -490,5 +537,38 @@ mod tests {
         assert!(i64_to_js_safe_f64(JS_MAX_SAFE_I64 + 1).is_err());
         assert!(i64_to_js_safe_f64(i64::MAX).is_err());
         assert_eq!(version(), env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn wasm_inner_reads_alert_manifest_json() {
+        use sub_seriespack_core::{pack_f64_bounded, AggKind, AlertRule, ChannelBound, CmpOp};
+        let n = 128usize;
+        let ts: Vec<i64> = (0..n)
+            .map(|i| 1_735_689_600_000 + (i as i64) * 15_000)
+            .collect();
+        let vals = vec![20.0f64; n];
+        let rule = AlertRule {
+            channel_idx: 0,
+            agg: AggKind::AvgOverTime,
+            op: CmpOp::Gt,
+            window_ms: 60_000,
+            hold_ms: 30_000,
+            threshold: 55.0,
+        };
+        let ssp = pack_f64_bounded(
+            &ts,
+            &[&vals],
+            &[ChannelBound::AlertPreserving { max_abs_err: None }],
+            &[rule],
+            15_000,
+            64,
+        )
+        .unwrap();
+        let json = read_alert_manifest_json_inner(&ssp).unwrap();
+        assert!(json.contains("\"mode\":\"alert\""));
+        assert!(json.contains("\"agg\":\"avg_over_time\""));
+        assert!(json.contains("\"threshold\":55"));
+        let decoded = decode_range_f64_inner(&ssp, ts[0] as f64, ts[n - 1] as f64).unwrap();
+        assert_eq!(decoded.timestamps.len(), n);
     }
 }

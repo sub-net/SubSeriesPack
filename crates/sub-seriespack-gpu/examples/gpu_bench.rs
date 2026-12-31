@@ -100,7 +100,11 @@ fn bench_workload(
     let got_f64 = unpack_f64_columns(&rb_f64, n_ch, samples);
     for (ci, (c, g)) in cpu_f64.channels.iter().zip(got_f64.iter()).enumerate() {
         for (i, (&cv, &gv)) in c.iter().zip(g.iter()).enumerate() {
-            assert_eq!(cv.to_bits(), gv.to_bits(), "{label} f64 mismatch ch{ci}[{i}]");
+            assert_eq!(
+                cv.to_bits(),
+                gv.to_bits(),
+                "{label} f64 mismatch ch{ci}[{i}]"
+            );
         }
     }
 
@@ -111,7 +115,11 @@ fn bench_workload(
     let got_f32_nat = unpack_f32_columns(&rb_f32_nat, n_ch, samples);
     for (ci, (c, g)) in channels_f32.iter().zip(got_f32_nat.iter()).enumerate() {
         for (i, (&cv, &gv)) in c.iter().zip(g.iter()).enumerate() {
-            assert_eq!(cv.to_bits(), gv.to_bits(), "{label} f32 mismatch ch{ci}[{i}]");
+            assert_eq!(
+                cv.to_bits(),
+                gv.to_bits(),
+                "{label} f32 mismatch ch{ci}[{i}]"
+            );
         }
     }
 

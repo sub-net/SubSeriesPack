@@ -9,8 +9,9 @@ use std::ptr;
 use std::slice;
 
 use sub_seriespack_core::{
-    pack_f64, FixedBufDecodeStateF64, FixedBufStreamStateF64, SeriesError, SspArchive,
-    DEFAULT_BLOCK_SAMPLES,
+    pack_f64, pack_f64_bounded, read_alert_manifest, verify_archive_alerts, AggKind, AlertRule,
+    ChannelBound, CmpOp, FixedBufDecodeStateF64, FixedBufStreamStateF64, SeriesError, SspArchive,
+    CHANNEL_MODE_ALERT, CHANNEL_MODE_LOSSLESS, CHANNEL_MODE_UNIFORM, DEFAULT_BLOCK_SAMPLES,
 };
 
 pub const SUB_SERIESPACK_OK: i32 = 0;
@@ -223,9 +224,10 @@ unsafe fn slice_from_raw_checked<'a, T>(
     if ptr.is_null() {
         return Err((SUB_SERIESPACK_ERR_NULL, b"null input pointer\0"));
     }
-    let byte_len = len
-        .checked_mul(core::mem::size_of::<T>())
-        .ok_or((SUB_SERIESPACK_ERR_ARG, b"input length overflow\0".as_slice()))?;
+    let byte_len = len.checked_mul(core::mem::size_of::<T>()).ok_or((
+        SUB_SERIESPACK_ERR_ARG,
+        b"input length overflow\0".as_slice(),
+    ))?;
     if byte_len > isize::MAX as usize {
         return Err((SUB_SERIESPACK_ERR_ARG, b"input length too large\0"));
     }
@@ -767,6 +769,289 @@ pub unsafe extern "C" fn sub_seriespack_free_bins(buf: *mut SubSeriesPackMinMaxB
     }));
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SubSeriesPackChannelBound {
+    pub mode: u8,
+    pub has_max_err: u8,
+    pub reserved: [u8; 6],
+    pub max_abs_err: f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SubSeriesPackAlertRule {
+    pub channel_idx: u32,
+    pub agg_kind: u8,
+    pub cmp_op: u8,
+    pub reserved: [u8; 2],
+    pub window_ms: i64,
+    pub hold_ms: i64,
+    pub threshold: f64,
+}
+
+/// # Safety
+/// - `timestamps_ms` must be readable for `sample_count` elements.
+/// - `values` must be readable for `sample_count * channel_count` elements (channel-major).
+/// - `bounds` must be readable for `channel_count` elements.
+/// - `rules` may be NULL when `rule_count == 0`, otherwise readable for `rule_count` elements.
+/// - `out` and `out_len` must be writable and disjoint from inputs.
+/// - On `SUB_SERIESPACK_OK`, release `*out` exactly once via `sub_seriespack_free(*out, *out_len)`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn sub_seriespack_pack_f64_bounded(
+    timestamps_ms: *const i64,
+    values: *const f64,
+    sample_count: usize,
+    channel_count: u32,
+    bounds: *const SubSeriesPackChannelBound,
+    rules: *const SubSeriesPackAlertRule,
+    rule_count: usize,
+    eval_step_ms: i64,
+    block_samples: u32,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    guard_ffi(|| {
+        clear_error();
+        if out.is_null() || out_len.is_null() {
+            return set_static_error(SUB_SERIESPACK_ERR_NULL, b"null output pointer\0");
+        }
+        unsafe {
+            out.write(ptr::null_mut());
+            out_len.write(0);
+        }
+        if channel_count == 0 {
+            return set_static_error(SUB_SERIESPACK_ERR_ARG, b"channel_count must be >= 1\0");
+        }
+        let ch_count = channel_count as usize;
+        let total_vals = match sample_count.checked_mul(ch_count) {
+            Some(n) => n,
+            None => return set_static_error(SUB_SERIESPACK_ERR_ARG, b"sample count overflow\0"),
+        };
+        let ts_slice = match unsafe { slice_from_raw_checked(timestamps_ms, sample_count, true) } {
+            Ok(s) => s,
+            Err((code, msg)) => return set_static_error(code, msg),
+        };
+        let val_slice = match unsafe { slice_from_raw_checked(values, total_vals, true) } {
+            Ok(s) => s,
+            Err((code, msg)) => return set_static_error(code, msg),
+        };
+        let raw_bounds = match unsafe { slice_from_raw_checked(bounds, ch_count, false) } {
+            Ok(s) => s,
+            Err((code, msg)) => return set_static_error(code, msg),
+        };
+        let raw_rules = match unsafe { slice_from_raw_checked(rules, rule_count, true) } {
+            Ok(s) => s,
+            Err((code, msg)) => return set_static_error(code, msg),
+        };
+
+        let mut rust_bounds = Vec::with_capacity(ch_count);
+        for rb in raw_bounds {
+            if rb.reserved != [0u8; 6] {
+                return set_static_error(
+                    SUB_SERIESPACK_ERR_ARG,
+                    b"non-zero reserved bytes in channel bound\0",
+                );
+            }
+            let b = match rb.mode {
+                CHANNEL_MODE_LOSSLESS => ChannelBound::Lossless,
+                CHANNEL_MODE_ALERT => ChannelBound::AlertPreserving {
+                    max_abs_err: if rb.has_max_err != 0 {
+                        Some(rb.max_abs_err)
+                    } else {
+                        None
+                    },
+                },
+                CHANNEL_MODE_UNIFORM => ChannelBound::UniformAbs {
+                    max_abs_err: rb.max_abs_err,
+                },
+                _ => {
+                    return set_static_error(
+                        SUB_SERIESPACK_ERR_ARG,
+                        b"invalid channel bound mode\0",
+                    );
+                }
+            };
+            rust_bounds.push(b);
+        }
+
+        let mut rust_rules = Vec::with_capacity(rule_count);
+        for rr in raw_rules {
+            if rr.reserved != [0u8; 2] {
+                return set_static_error(
+                    SUB_SERIESPACK_ERR_ARG,
+                    b"non-zero reserved bytes in alert rule\0",
+                );
+            }
+            let agg = match AggKind::from_u8(rr.agg_kind) {
+                Ok(a) => a,
+                Err(e) => return set_error(SUB_SERIESPACK_ERR_ARG, e.to_string()),
+            };
+            let op = match CmpOp::from_u8(rr.cmp_op) {
+                Ok(o) => o,
+                Err(e) => return set_error(SUB_SERIESPACK_ERR_ARG, e.to_string()),
+            };
+            rust_rules.push(AlertRule {
+                channel_idx: rr.channel_idx,
+                agg,
+                op,
+                window_ms: rr.window_ms,
+                hold_ms: rr.hold_ms,
+                threshold: rr.threshold,
+            });
+        }
+
+        let mut ch_slices: Vec<&[f64]> = Vec::with_capacity(ch_count);
+        for c in 0..ch_count {
+            let s = c * sample_count;
+            ch_slices.push(&val_slice[s..s + sample_count]);
+        }
+        let bs = if block_samples == 0 {
+            DEFAULT_BLOCK_SAMPLES
+        } else {
+            block_samples
+        };
+        match pack_f64_bounded(
+            ts_slice,
+            &ch_slices,
+            &rust_bounds,
+            &rust_rules,
+            eval_step_ms,
+            bs,
+        ) {
+            Ok(bytes) => {
+                let (ptr, len) = leak_vec(bytes);
+                unsafe {
+                    out.write(ptr);
+                    out_len.write(len);
+                }
+                SUB_SERIESPACK_OK
+            }
+            Err(e) => set_error(series_err_code(&e), e.to_string()),
+        }
+    })
+}
+
+/// # Safety
+/// - `ssp` must be readable for `ssp_len` bytes.
+/// - `out_rules` and `out_rule_count` must be writable.
+/// - On `SUB_SERIESPACK_OK`, release `*out_rules` via `sub_seriespack_free_alert_rules`.
+#[no_mangle]
+pub unsafe extern "C" fn sub_seriespack_read_alert_rules(
+    ssp: *const u8,
+    ssp_len: usize,
+    out_rules: *mut *mut SubSeriesPackAlertRule,
+    out_rule_count: *mut usize,
+) -> i32 {
+    guard_ffi(|| {
+        clear_error();
+        if out_rules.is_null() || out_rule_count.is_null() {
+            return set_static_error(SUB_SERIESPACK_ERR_NULL, b"null output pointer\0");
+        }
+        unsafe {
+            out_rules.write(ptr::null_mut());
+            out_rule_count.write(0);
+        }
+        let bytes = match unsafe { slice_from_raw_checked(ssp, ssp_len, false) } {
+            Ok(s) if !s.is_empty() => s,
+            Ok(_) => return set_static_error(SUB_SERIESPACK_ERR_ARG, b"empty input\0"),
+            Err((code, msg)) => return set_static_error(code, msg),
+        };
+        match read_alert_manifest(bytes) {
+            Ok(manifest) => {
+                let c_rules: Vec<SubSeriesPackAlertRule> = manifest
+                    .rules
+                    .into_iter()
+                    .map(|r| SubSeriesPackAlertRule {
+                        channel_idx: r.channel_idx,
+                        agg_kind: r.agg as u8,
+                        cmp_op: r.op as u8,
+                        reserved: [0u8; 2],
+                        window_ms: r.window_ms,
+                        hold_ms: r.hold_ms,
+                        threshold: r.threshold,
+                    })
+                    .collect();
+                let (ptr, len) = leak_vec(c_rules);
+                unsafe {
+                    out_rules.write(ptr);
+                    out_rule_count.write(len);
+                }
+                SUB_SERIESPACK_OK
+            }
+            Err(e) => set_error(series_err_code(&e), e.to_string()),
+        }
+    })
+}
+
+/// # Safety
+/// If `buf` is non-NULL, it must have been returned by `sub_seriespack_read_alert_rules`
+/// with the same `len`, and must not be used after this call.
+#[no_mangle]
+pub unsafe extern "C" fn sub_seriespack_free_alert_rules(
+    buf: *mut SubSeriesPackAlertRule,
+    len: usize,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if buf.is_null() || len == 0 {
+            return;
+        }
+        unsafe {
+            drop(Box::from_raw(ptr::slice_from_raw_parts_mut(buf, len)));
+        }
+    }));
+}
+
+/// # Safety
+/// - `timestamps_ms` must be readable for `sample_count` elements.
+/// - `values` must be readable for `sample_count * channel_count` elements (channel-major).
+/// - `ssp` must be readable for `ssp_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn sub_seriespack_verify_alerts(
+    timestamps_ms: *const i64,
+    values: *const f64,
+    sample_count: usize,
+    channel_count: u32,
+    ssp: *const u8,
+    ssp_len: usize,
+    eval_step_ms: i64,
+) -> i32 {
+    guard_ffi(|| {
+        clear_error();
+        if channel_count == 0 {
+            return set_static_error(SUB_SERIESPACK_ERR_ARG, b"channel_count must be >= 1\0");
+        }
+        let ch_count = channel_count as usize;
+        let total_vals = match sample_count.checked_mul(ch_count) {
+            Some(n) => n,
+            None => return set_static_error(SUB_SERIESPACK_ERR_ARG, b"sample count overflow\0"),
+        };
+        let ts_slice = match unsafe { slice_from_raw_checked(timestamps_ms, sample_count, true) } {
+            Ok(s) => s,
+            Err((code, msg)) => return set_static_error(code, msg),
+        };
+        let val_slice = match unsafe { slice_from_raw_checked(values, total_vals, true) } {
+            Ok(s) => s,
+            Err((code, msg)) => return set_static_error(code, msg),
+        };
+        let bytes = match unsafe { slice_from_raw_checked(ssp, ssp_len, false) } {
+            Ok(s) if !s.is_empty() => s,
+            Ok(_) => return set_static_error(SUB_SERIESPACK_ERR_ARG, b"empty input\0"),
+            Err((code, msg)) => return set_static_error(code, msg),
+        };
+        let mut ch_slices: Vec<&[f64]> = Vec::with_capacity(ch_count);
+        for c in 0..ch_count {
+            let s = c * sample_count;
+            ch_slices.push(&val_slice[s..s + sample_count]);
+        }
+        match verify_archive_alerts(ts_slice, &ch_slices, bytes, eval_step_ms) {
+            Ok(()) => SUB_SERIESPACK_OK,
+            Err(e) => set_error(series_err_code(&e), e.to_string()),
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -777,7 +1062,8 @@ mod tests {
     fn ffi_streaming_roundtrip_and_buffer_errors() {
         let mut buf = [0u8; 4096];
         let mut enc = MaybeUninit::<SubSeriesPackStreamEncoder>::uninit();
-        let rc = unsafe { sub_seriespack_stream_init(enc.as_mut_ptr(), buf.as_mut_ptr(), buf.len()) };
+        let rc =
+            unsafe { sub_seriespack_stream_init(enc.as_mut_ptr(), buf.as_mut_ptr(), buf.len()) };
         assert_eq!(rc, SUB_SERIESPACK_OK);
         let enc = unsafe { enc.assume_init_mut() };
 
@@ -884,7 +1170,15 @@ mod tests {
         let mut out_ptr: *mut u8 = ptr::null_mut();
         let mut out_len: usize = 0;
         let rc = unsafe {
-            sub_seriespack_pack_f64(ptr::null(), ptr::null(), 10, 1, 0, &mut out_ptr, &mut out_len)
+            sub_seriespack_pack_f64(
+                ptr::null(),
+                ptr::null(),
+                10,
+                1,
+                0,
+                &mut out_ptr,
+                &mut out_len,
+            )
         };
         assert_eq!(rc, SUB_SERIESPACK_ERR_NULL);
         assert_eq!(sub_seriespack_error_code(), SUB_SERIESPACK_ERR_NULL);
@@ -894,7 +1188,9 @@ mod tests {
 
         // Pack 2 channels x 256 samples across 4 blocks (block_samples=64).
         let n = 256usize;
-        let ts: Vec<i64> = (0..n).map(|i| 1_700_000_000_000 + (i as i64) * 60_000).collect();
+        let ts: Vec<i64> = (0..n)
+            .map(|i| 1_700_000_000_000 + (i as i64) * 60_000)
+            .collect();
         let mut vals = Vec::with_capacity(n * 2);
         for i in 0..n {
             vals.push(20.0 + (i % 50) as f64 * 0.1);
@@ -929,7 +1225,10 @@ mod tests {
         assert_eq!(info.channel_count, 2);
         assert_eq!(info.block_count, 4);
         assert_eq!(info.total_samples, n as u64);
-        assert_eq!(unsafe { sub_seriespack_verify(out_ptr, out_len) }, SUB_SERIESPACK_OK);
+        assert_eq!(
+            unsafe { sub_seriespack_verify(out_ptr, out_len) },
+            SUB_SERIESPACK_OK
+        );
 
         // Range decode on channel 1 across block boundaries [50..=150].
         let mut r_ts: *mut i64 = ptr::null_mut();

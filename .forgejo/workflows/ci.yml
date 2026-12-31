@@ -117,6 +117,7 @@ jobs:
           "${bin_dir}/sub-seriespack" verify "${work}/sample.ssp"
           "${bin_dir}/sub-seriespack" verify "${work}/sample.csv" --block-samples 64
           "${bin_dir}/sub-seriespack" measure --check-gates
+          "${bin_dir}/sub-seriespack" measure --bounded --check-gates
           rm -rf "${work}"
 
       - name: C99 FFI smoke test

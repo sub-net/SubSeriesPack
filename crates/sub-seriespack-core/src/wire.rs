@@ -23,14 +23,20 @@ pub const FLAG_HAS_FOOTER_INDEX: u8 = 1 << 1;
 /// (`0 = DeXOR`, `1 = Gorilla Binary-XOR`). Older archives with bit 2 clear decode seamlessly
 /// as `codec_id = 0`.
 pub const FLAG_ADAPTIVE_XOR: u8 = 1 << 2;
-/// Mask of all recognized header flag bits.
-pub const KNOWN_FLAGS_MASK: u8 =
-    FLAG_MULTI_CHANNEL | FLAG_HAS_FOOTER_INDEX | FLAG_ADAPTIVE_XOR;
+/// Header flag bit 3: additive bounded-error and alert-threshold-preserving block mode
+/// (`codec_id` in `0..=3`, followed by a trailing `ALRT` v1 manifest after the Block Directory).
+pub const FLAG_BOUNDED_ALERT: u8 = 1 << 3;
+/// Mask of all recognized header flag bits for zero-`alloc` lossless decoders.
+pub const KNOWN_FLAGS_MASK: u8 = FLAG_MULTI_CHANNEL | FLAG_HAS_FOOTER_INDEX | FLAG_ADAPTIVE_XOR;
 
 /// Per-channel codec identifier: DeXOR decimal-space XOR (`arxiv:2601.00695`).
 pub const CODEC_DEXOR: u8 = 0;
 /// Per-channel codec identifier: Gorilla `u64` Binary-XOR (used adaptively on high-precision streams).
 pub const CODEC_BINARY_XOR: u8 = 1;
+/// Per-channel codec identifier: alert-threshold-preserving predictive range coder (`FLAG_BOUNDED_ALERT`).
+pub const CODEC_ALERT_BOUNDED: u8 = 2;
+/// Per-channel codec identifier: uniform absolute-error-bounded predictive range coder (`FLAG_BOUNDED_ALERT`).
+pub const CODEC_UNIFORM_BOUNDED: u8 = 3;
 
 /// Default sample count per independently decodable block.
 pub const DEFAULT_BLOCK_SAMPLES: u32 = 1024;
@@ -128,12 +134,18 @@ impl SspHeader {
         }
         let value_type = ValueType::from_u8(bytes[5])?;
         let flags = bytes[6];
-        if (flags & !KNOWN_FLAGS_MASK) != 0 {
+        #[cfg(feature = "alloc")]
+        let allowed_flags = KNOWN_FLAGS_MASK | FLAG_BOUNDED_ALERT;
+        #[cfg(not(feature = "alloc"))]
+        let allowed_flags = KNOWN_FLAGS_MASK;
+        if (flags & !allowed_flags) != 0 {
             return Err(SeriesError::InvalidFlags(flags));
         }
         let reserved = bytes[7];
         if reserved != 0 {
-            return Err(SeriesError::CorruptedStream("non-zero reserved header byte"));
+            return Err(SeriesError::CorruptedStream(
+                "non-zero reserved header byte",
+            ));
         }
         let stored_crc = u32::from_le_bytes([bytes[36], bytes[37], bytes[38], bytes[39]]);
         let computed_crc = crc32c(&bytes[0..36]);

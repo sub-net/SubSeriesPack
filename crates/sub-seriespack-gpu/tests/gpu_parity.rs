@@ -41,7 +41,10 @@ fn gpu_parity_all_four_profiles_f64_f32_and_timestamps() {
         ("synthetic_1y_env_4ch", generate_synthetic_trace(4096)),
         ("noisy_decimal_dp6", generate_noisy_decimal_dp6_trace(4096)),
         ("multiscale_var_q", generate_multiscale_var_q_trace(4096)),
-        ("high_precision_dp16", generate_high_precision_dp16_trace(4096)),
+        (
+            "high_precision_dp16",
+            generate_high_precision_dp16_trace(4096),
+        ),
     ];
 
     for (name, trace) in &profiles {
@@ -113,7 +116,12 @@ fn gpu_parity_all_four_profiles_f64_f32_and_timestamps() {
         let gpu_f32_native = dec
             .decode_f32_native_readback(&device, &queue, &ssp_f32)
             .unwrap();
-        for (ci, (c_col, g_col)) in cpu_f32.channels.iter().zip(gpu_f32_native.iter()).enumerate() {
+        for (ci, (c_col, g_col)) in cpu_f32
+            .channels
+            .iter()
+            .zip(gpu_f32_native.iter())
+            .enumerate()
+        {
             for (i, (&cv, &gv)) in c_col.iter().zip(g_col.iter()).enumerate() {
                 assert_eq!(
                     cv.to_bits(),
@@ -141,7 +149,7 @@ fn gpu_parity_pathological_ieee754_and_timestamp_extremes() {
             10 => cur += 72 * 3_600_000, // 72-hour outage
             20 => cur -= 500_000,        // out-of-order negative jump
             30 => cur = i64::MAX - 100,
-            31 => cur = i64::MIN + 100,  // full 64-bit wrap
+            31 => cur = i64::MIN + 100, // full 64-bit wrap
             32 => cur = 0,
             33 => cur = -1_000_000,
             _ => cur = cur.wrapping_add(60_000 + ((i as i64 % 7) - 3) * 17),

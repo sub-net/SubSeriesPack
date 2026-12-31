@@ -45,10 +45,7 @@ pub struct SeriesTable {
 ///   - `{"timestamp_ms": 1735689600000, "values": [21.4, 55.2]}`
 ///   - `{"ts": 1735689600000, "values": [21.4, 55.2]}`
 ///   - `{"timestamp_ms": 1735689600000, "value": 21.4}` (or `"v"`)
-pub fn read_table<R: BufRead>(
-    reader: R,
-    format: TableFormat,
-) -> Result<SeriesTable, String> {
+pub fn read_table<R: BufRead>(reader: R, format: TableFormat) -> Result<SeriesTable, String> {
     match format {
         TableFormat::Csv => read_csv(reader),
         TableFormat::Jsonl => read_jsonl(reader),
@@ -448,7 +445,10 @@ mod tests {
                      1735689660000,-0.0,inf\n\
                      1735689720000,NaN,-inf\n";
         let tbl = read_table(Cursor::new(input.as_bytes()), TableFormat::Csv).unwrap();
-        assert_eq!(tbl.timestamps_ms, vec![1735689600000, 1735689660000, 1735689720000]);
+        assert_eq!(
+            tbl.timestamps_ms,
+            vec![1735689600000, 1735689660000, 1735689720000]
+        );
         assert_eq!(tbl.channels.len(), 2);
         assert_eq!(tbl.channels[0][0], 21.45);
         assert_eq!(tbl.channels[0][1].to_bits(), (-0.0f64).to_bits());
@@ -457,10 +457,20 @@ mod tests {
         assert_eq!(tbl.channels[1][2], f64::NEG_INFINITY);
 
         let mut buf = Vec::new();
-        write_table(&mut buf, &tbl.timestamps_ms, &tbl.channels, TableFormat::Csv, true).unwrap();
+        write_table(
+            &mut buf,
+            &tbl.timestamps_ms,
+            &tbl.channels,
+            TableFormat::Csv,
+            true,
+        )
+        .unwrap();
         let reparsed = read_table(Cursor::new(buf), TableFormat::Csv).unwrap();
         assert_eq!(reparsed.timestamps_ms, tbl.timestamps_ms);
-        assert_eq!(reparsed.channels[0][0].to_bits(), tbl.channels[0][0].to_bits());
+        assert_eq!(
+            reparsed.channels[0][0].to_bits(),
+            tbl.channels[0][0].to_bits()
+        );
         assert_eq!(reparsed.channels[0][1].to_bits(), (-0.0f64).to_bits());
         assert!(reparsed.channels[0][2].is_nan());
     }

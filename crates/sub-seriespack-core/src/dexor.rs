@@ -7,11 +7,9 @@
 //! - `1110` (4b): 5-bit `(q + 20)`, 4-bit `delta` + `[sign if alpha == 0 && delta > 0]` + `|beta|` (`L_BAR[delta]` bits).
 //! - `1111` (4b): Exception Handler (adaptive Exponential Subtraction, guarantees 100% bit-exact lossless round-trip for every IEEE-754 bit pattern including `-0.0`, subnormals, infinities, and payload NaNs).
 
-#[cfg(feature = "alloc")]
-use crate::bits::{SliceBitReader, VecBitWriter};
 use crate::bits::{BitReader, BitWriter};
 #[cfg(feature = "alloc")]
-use crate::decimal::{POW10_F32, POW10_F64};
+use crate::bits::{SliceBitReader, VecBitWriter};
 use crate::decimal::{
     compute_alpha_pair_f32, compute_alpha_pair_f64, decimal_to_f32, decimal_to_f64, div_pow10_u64,
     exact_int_at_q_f32, exact_int_at_q_f64, find_min_delta_f32, find_min_delta_f64,
@@ -19,6 +17,8 @@ use crate::decimal::{
     F32_MAX_EXACT_INT, F64_MAX_EXACT_INT, L_BAR, MAX_DELTA_F32, MAX_DELTA_F64, POW10_I64, Q_BIAS,
     Q_MAX, Q_MIN,
 };
+#[cfg(feature = "alloc")]
+use crate::decimal::{POW10_F32, POW10_F64};
 use crate::error::SeriesError;
 
 #[cfg(feature = "alloc")]
@@ -303,7 +303,15 @@ impl DeXorValueStateF64 {
                         && alpha_sign == self.prev_alpha_sign
                         && alpha_scaled == self.prev_alpha_scaled;
                     let cost = (if is_case10 { 2 } else { 7 }) + sign_b + L_BAR[delta as usize];
-                    (cost, is_case10, delta, alpha_sign, alpha_scaled, beta, v_int)
+                    (
+                        cost,
+                        is_case10,
+                        delta,
+                        alpha_sign,
+                        alpha_scaled,
+                        beta,
+                        v_int,
+                    )
                 },
             )
         });
@@ -311,9 +319,7 @@ impl DeXorValueStateF64 {
         // Case 1110 costs at least 13 bits, so skip trailing-zero search whenever `reuse_opt`
         // already costs <= 13 bits (guaranteed winner with zero wasted work).
         let new_q_opt = match reuse_candidate {
-            Some(v_int)
-                if v_int != 0 && v_int % 100 == 0 && reuse_opt.is_none_or(|r| r.0 > 13) =>
-            {
+            Some(v_int) if v_int != 0 && v_int % 100 == 0 && reuse_opt.is_none_or(|r| r.0 > 13) => {
                 let mut q_new = self.prev_q;
                 let mut m = v_int;
                 while q_new < Q_MAX && m % 10 == 0 {
@@ -333,18 +339,20 @@ impl DeXorValueStateF64 {
                 }
             }
             Some(_) => None,
-            None => find_tail_f64_after_miss(val, v_bits, self.prev_q).and_then(|(q_new, v_int)| {
-                if q_new == self.prev_q {
-                    return None;
-                }
-                find_min_delta_f64(self.prev_bits, None, v_int, q_new).map(
-                    |(delta, alpha_sign, alpha_scaled, beta)| {
-                        let sign_b = u8::from(alpha_sign == 0 && delta > 0);
-                        let cost = 13 + sign_b + L_BAR[delta as usize];
-                        (cost, q_new, delta, alpha_sign, alpha_scaled, beta, v_int)
-                    },
-                )
-            }),
+            None => {
+                find_tail_f64_after_miss(val, v_bits, self.prev_q).and_then(|(q_new, v_int)| {
+                    if q_new == self.prev_q {
+                        return None;
+                    }
+                    find_min_delta_f64(self.prev_bits, None, v_int, q_new).map(
+                        |(delta, alpha_sign, alpha_scaled, beta)| {
+                            let sign_b = u8::from(alpha_sign == 0 && delta > 0);
+                            let cost = 13 + sign_b + L_BAR[delta as usize];
+                            (cost, q_new, delta, alpha_sign, alpha_scaled, beta, v_int)
+                        },
+                    )
+                })
+            }
         };
 
         match (reuse_opt, new_q_opt) {
@@ -697,19 +705,17 @@ impl DeXorValueStateF64 {
                     let neg = ((peek >> 61) & 1) != 0;
                     let mag = (peek << 3) >> (64 - c10_width);
                     if mag >= c10_limit {
-                        return Err(cold_corrupted_or_eof(
-                            inp,
-                            "DeXOR suffix exceeds 10^delta",
-                        ));
+                        return Err(cold_corrupted_or_eof(inp, "DeXOR suffix exceeds 10^delta"));
                     }
-                    if neg { -(mag as i64) } else { mag as i64 }
+                    if neg {
+                        -(mag as i64)
+                    } else {
+                        mag as i64
+                    }
                 } else {
                     let mag = (peek << 2) >> (64 - c10_width);
                     if mag >= c10_limit {
-                        return Err(cold_corrupted_or_eof(
-                            inp,
-                            "DeXOR suffix exceeds 10^delta",
-                        ));
+                        return Err(cold_corrupted_or_eof(inp, "DeXOR suffix exceeds 10^delta"));
                     }
                     if prev_alpha_sign < 0 {
                         -(mag as i64)
@@ -812,7 +818,11 @@ impl DeXorValueStateF64 {
                                 "DeXOR suffix exceeds 10^delta",
                             ));
                         }
-                        if neg { -(mag as i64) } else { mag as i64 }
+                        if neg {
+                            -(mag as i64)
+                        } else {
+                            mag as i64
+                        }
                     } else {
                         inp.consume(7)?;
                         read_suffix_fast(alpha_sign, delta, inp)?
@@ -857,11 +867,7 @@ impl DeXorValueStateF64 {
                 let q_enc = ((peek >> 55) & 0x1F) as i8;
                 let q = q_enc - Q_BIAS;
                 if !(Q_MIN..=Q_MAX).contains(&q) {
-                    return Err(cold_corrupted_or_eof_after(
-                        inp,
-                        13,
-                        "invalid DeXOR tail q",
-                    ));
+                    return Err(cold_corrupted_or_eof_after(inp, 13, "invalid DeXOR tail q"));
                 }
                 let delta = ((peek >> 51) & 0xF) as u8;
                 if delta > MAX_DELTA_F64 {
@@ -893,7 +899,11 @@ impl DeXorValueStateF64 {
                                 "DeXOR suffix exceeds 10^delta",
                             ));
                         }
-                        if neg { -(mag as i64) } else { mag as i64 }
+                        if neg {
+                            -(mag as i64)
+                        } else {
+                            mag as i64
+                        }
                     } else {
                         inp.consume(13)?;
                         read_suffix_fast(alpha_sign, delta, inp)?
@@ -1108,15 +1118,21 @@ impl DeXorValueStateF32 {
                         && alpha_sign == self.prev_alpha_sign
                         && alpha_scaled == self.prev_alpha_scaled;
                     let cost = (if is_case10 { 2 } else { 7 }) + sign_b + L_BAR[delta as usize];
-                    (cost, is_case10, delta, alpha_sign, alpha_scaled, beta, v_int)
+                    (
+                        cost,
+                        is_case10,
+                        delta,
+                        alpha_sign,
+                        alpha_scaled,
+                        beta,
+                        v_int,
+                    )
                 },
             )
         });
 
         let new_q_opt = match reuse_candidate {
-            Some(v_int)
-                if v_int != 0 && v_int % 100 == 0 && reuse_opt.is_none_or(|r| r.0 > 13) =>
-            {
+            Some(v_int) if v_int != 0 && v_int % 100 == 0 && reuse_opt.is_none_or(|r| r.0 > 13) => {
                 let mut q_new = self.prev_q;
                 let mut m = v_int;
                 while q_new < Q_MAX && m % 10 == 0 {
@@ -1136,18 +1152,20 @@ impl DeXorValueStateF32 {
                 }
             }
             Some(_) => None,
-            None => find_tail_f32_after_miss(val, v_bits, self.prev_q).and_then(|(q_new, v_int)| {
-                if q_new == self.prev_q {
-                    return None;
-                }
-                find_min_delta_f32(self.prev_bits, None, v_int, q_new).map(
-                    |(delta, alpha_sign, alpha_scaled, beta)| {
-                        let sign_b = u8::from(alpha_sign == 0 && delta > 0);
-                        let cost = 13 + sign_b + L_BAR[delta as usize];
-                        (cost, q_new, delta, alpha_sign, alpha_scaled, beta, v_int)
-                    },
-                )
-            }),
+            None => {
+                find_tail_f32_after_miss(val, v_bits, self.prev_q).and_then(|(q_new, v_int)| {
+                    if q_new == self.prev_q {
+                        return None;
+                    }
+                    find_min_delta_f32(self.prev_bits, None, v_int, q_new).map(
+                        |(delta, alpha_sign, alpha_scaled, beta)| {
+                            let sign_b = u8::from(alpha_sign == 0 && delta > 0);
+                            let cost = 13 + sign_b + L_BAR[delta as usize];
+                            (cost, q_new, delta, alpha_sign, alpha_scaled, beta, v_int)
+                        },
+                    )
+                })
+            }
         };
 
         match (reuse_opt, new_q_opt) {
@@ -1469,19 +1487,17 @@ impl DeXorValueStateF32 {
                     let neg = ((peek >> 61) & 1) != 0;
                     let mag = (peek << 3) >> (64 - c10_width);
                     if mag >= c10_limit {
-                        return Err(cold_corrupted_or_eof(
-                            inp,
-                            "DeXOR suffix exceeds 10^delta",
-                        ));
+                        return Err(cold_corrupted_or_eof(inp, "DeXOR suffix exceeds 10^delta"));
                     }
-                    if neg { -(mag as i64) } else { mag as i64 }
+                    if neg {
+                        -(mag as i64)
+                    } else {
+                        mag as i64
+                    }
                 } else {
                     let mag = (peek << 2) >> (64 - c10_width);
                     if mag >= c10_limit {
-                        return Err(cold_corrupted_or_eof(
-                            inp,
-                            "DeXOR suffix exceeds 10^delta",
-                        ));
+                        return Err(cold_corrupted_or_eof(inp, "DeXOR suffix exceeds 10^delta"));
                     }
                     if prev_alpha_sign < 0 {
                         -(mag as i64)
@@ -1550,7 +1566,11 @@ impl DeXorValueStateF32 {
                                 "DeXOR suffix exceeds 10^delta",
                             ));
                         }
-                        if neg { -(mag as i64) } else { mag as i64 }
+                        if neg {
+                            -(mag as i64)
+                        } else {
+                            mag as i64
+                        }
                     } else {
                         inp.consume(7)?;
                         read_suffix_fast(alpha_sign, delta, inp)?
@@ -1626,7 +1646,11 @@ impl DeXorValueStateF32 {
                                 "DeXOR suffix exceeds 10^delta",
                             ));
                         }
-                        if neg { -(mag as i64) } else { mag as i64 }
+                        if neg {
+                            -(mag as i64)
+                        } else {
+                            mag as i64
+                        }
                     } else {
                         inp.consume(13)?;
                         read_suffix_fast(alpha_sign, delta, inp)?
@@ -1766,18 +1790,17 @@ fn write_header_and_suffix<W: BitWriter>(
     if alpha_sign == 0 {
         let sign_bit = u64::from(beta < 0);
         let shift = width + 1;
-        out.write_bits((header << shift) | (sign_bit << width) | mag, header_bits + shift)
+        out.write_bits(
+            (header << shift) | (sign_bit << width) | mag,
+            header_bits + shift,
+        )
     } else {
         out.write_bits((header << width) | mag, header_bits + width)
     }
 }
 
 #[inline(always)]
-fn read_suffix<R: BitReader>(
-    alpha_sign: i8,
-    delta: u8,
-    inp: &mut R,
-) -> Result<i64, SeriesError> {
+fn read_suffix<R: BitReader>(alpha_sign: i8, delta: u8, inp: &mut R) -> Result<i64, SeriesError> {
     if delta == 0 {
         return Ok(0);
     }

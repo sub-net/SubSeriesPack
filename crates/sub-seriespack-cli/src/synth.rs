@@ -236,9 +236,7 @@ pub fn generate_synthetic_trace(samples: usize) -> SyntheticTrace {
         temp_drift = temp_drift * 0.995 + rng.next_signed_unit() * 0.015;
         rh_drift = rh_drift * 0.995 + rng.next_signed_unit() * 0.08;
 
-        let t_raw = 14.5
-            - 10.5 * (TAU * year_phase).cos()
-            - 5.2 * (TAU * day_phase).cos()
+        let t_raw = 14.5 - 10.5 * (TAU * year_phase).cos() - 5.2 * (TAU * day_phase).cos()
             + temp_drift
             + rng.next_signed_unit() * 0.025;
         temp.push(quantize_decimal(t_raw.clamp(-15.0, 42.0), 100.0));
@@ -298,7 +296,10 @@ pub fn generate_noisy_decimal_dp6_trace(samples: usize) -> SyntheticTrace {
         // Solar irradiance (W/m^2, q = -2, dp = 5..6): ~105.00..1050.00 with cloud transients (delta 3..4).
         let sun = 520.0 + 380.0 * (TAU * day_phase).sin();
         let cloud = rng.next_signed_unit() * 38.50 + 14.25 * (TAU * (i as f64) / 29.0).cos();
-        irradiance.push(quantize_decimal((sun + cloud).clamp(100.00, 1199.99), 100.0));
+        irradiance.push(quantize_decimal(
+            (sun + cloud).clamp(100.00, 1199.99),
+            100.0,
+        ));
 
         // Dissolved oxygen (mg/L, q = -4, dp = 5..6): ~6.2000..13.8000 with ±0.0450 mg/L turbulence (delta 3).
         do_state = (do_state + rng.next_signed_unit() * 0.018).clamp(6.5000, 13.5000);
@@ -306,8 +307,8 @@ pub fn generate_noisy_decimal_dp6_trace(samples: usize) -> SyntheticTrace {
         dissolved_o2.push(quantize_decimal(do_val, 10_000.0));
 
         // Wind speed (m/s, q = -3, dp = 4..5): ~1.500..28.500 with ±1.350 m/s gusts (delta 3..4).
-        w_state = (w_state * 0.985 + 6.400 * 0.015 + rng.next_signed_unit() * 0.45)
-            .clamp(2.000, 24.000);
+        w_state =
+            (w_state * 0.985 + 6.400 * 0.015 + rng.next_signed_unit() * 0.45).clamp(2.000, 24.000);
         let w_val = (w_state + rng.next_signed_unit() * 1.250).clamp(1.000, 29.999);
         wind.push(quantize_decimal(w_val, 1_000.0));
     }
@@ -362,7 +363,8 @@ pub fn generate_multiscale_var_q_trace(samples: usize) -> SyntheticTrace {
             q2
         };
         let base2 = 10.0_f64.powi(q2_eff + 2);
-        let v2 = base2 * (2.4 + 0.9 * (TAU * (i as f64) / 64.0).sin() + 0.15 * rng.next_signed_unit());
+        let v2 =
+            base2 * (2.4 + 0.9 * (TAU * (i as f64) / 64.0).sin() + 0.15 * rng.next_signed_unit());
         flow.push(quantize_at_q(v2.max(0.0001), q2_eff));
 
         // Channel 3: spectral flux (W/m^2) switching q rapidly across -4..+2 every 4 samples.
