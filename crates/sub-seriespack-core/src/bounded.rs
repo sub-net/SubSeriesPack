@@ -475,16 +475,19 @@ impl RangeEncoder {
 
     #[inline]
     fn encode_bit(&mut self, bit: u8, p0: &mut u16) {
-        let prob = (*p0).clamp(1, 4095) as u32;
+        // Both adaptation steps move at most 1/16 of the distance to
+        // an endpoint, so a valid model probability stays in 1..=4095.
+        debug_assert!((1..=4095).contains(p0));
+        let prob = u32::from(*p0);
         let old = self.range;
         let bound = (old >> 12) * prob;
         if bit == 0 {
             self.range = bound;
-            *p0 = (*p0).saturating_add((4095 - *p0) >> 4).min(4095);
+            *p0 += (4095 - *p0) >> 4;
         } else {
             self.low = self.low.wrapping_add(bound);
             self.range = old - bound;
-            *p0 = (*p0).saturating_sub(*p0 >> 4).max(1);
+            *p0 -= *p0 >> 4;
         }
         self.normalize();
     }
@@ -555,19 +558,40 @@ impl<'a> RangeDecoder<'a> {
         Ok(())
     }
 
+    /// Once the zero probability has converged, four more holds leave
+    /// the model and low endpoint unchanged. The nested ranges can skip
+    /// normalization only if all four still span a high-byte boundary.
+    #[inline]
+    fn try_four_holds(&mut self) -> bool {
+        let hold = |r: u32| (r >> 12) * 4080;
+        let range = hold(hold(hold(hold(self.range))));
+        // The first step already removes at least 1/256 of the full
+        // interval. Thus each range in this batch lies between 2^24
+        // and 2^32 - 2^24, even across a wrapping upper endpoint.
+        if range >= RC_TOP && self.code.wrapping_sub(self.low) < range {
+            self.range = range;
+            true
+        } else {
+            false
+        }
+    }
+
     #[inline]
     fn decode_bit(&mut self, p0: &mut u16) -> Result<u8, SeriesError> {
-        let prob = (*p0).clamp(1, 4095) as u32;
+        // Both adaptation steps move at most 1/16 of the distance to
+        // an endpoint, so a valid model probability stays in 1..=4095.
+        debug_assert!((1..=4095).contains(p0));
+        let prob = u32::from(*p0);
         let old = self.range;
         let bound = (old >> 12) * prob;
         let bit = if self.code.wrapping_sub(self.low) < bound {
             self.range = bound;
-            *p0 = (*p0).saturating_add((4095 - *p0) >> 4).min(4095);
+            *p0 += (4095 - *p0) >> 4;
             0u8
         } else {
             self.low = self.low.wrapping_add(bound);
             self.range = old - bound;
-            *p0 = (*p0).saturating_sub(*p0 >> 4).max(1);
+            *p0 -= *p0 >> 4;
             1u8
         };
         self.normalize()?;
@@ -689,12 +713,12 @@ fn encode_bounded_payload(
     b_hi: &[f64],
     mode: u8,
     step: f64,
-) -> (Vec<u8>, Vec<f64>) {
+) -> Vec<u8> {
     let n = values.len();
-    let mut recon = Vec::with_capacity(n);
-    recon.push(values[0]);
+    let mut prev1 = values[0];
+    let mut prev2 = prev1;
     if n == 1 {
-        return (Vec::new(), recon);
+        return Vec::new();
     }
 
     let mut enc = RangeEncoder::with_capacity(n / 2 + 16);
@@ -706,14 +730,13 @@ fn encode_bounded_payload(
         let v = values[i];
         let lo_b = b_lo[i].max(0.0);
         let hi_b = b_hi[i].max(0.0);
-        let prev1 = recon[i - 1];
-        let prev2 = if i >= 2 { recon[i - 2] } else { prev1 };
         let pred = predict_sample(mode, prev1, prev2, i);
+        prev2 = prev1;
 
         if !v.is_finite() || (lo_b == 0.0 && hi_b == 0.0) {
             encode_escape_symbol(&mut enc, &mut probs, &mut prev_zero);
             escapes.push(v.to_bits());
-            recon.push(v);
+            prev1 = v;
             continue;
         }
 
@@ -731,7 +754,7 @@ fn encode_bounded_payload(
         // Lazy hold: emit symbol 0 whenever prediction stays strictly within budget.
         if pred.is_finite() && pred >= lo && pred <= hi {
             encode_step_symbol(&mut enc, &mut probs, &mut prev_zero, 0);
-            recon.push(pred);
+            prev1 = pred;
             continue;
         }
 
@@ -743,14 +766,14 @@ fn encode_bounded_payload(
             };
             if cand.is_finite() && cand >= lo && cand <= hi {
                 encode_step_symbol(&mut enc, &mut probs, &mut prev_zero, q);
-                recon.push(cand);
+                prev1 = cand;
                 continue;
             }
         }
 
         encode_escape_symbol(&mut enc, &mut probs, &mut prev_zero);
         escapes.push(v.to_bits());
-        recon.push(v);
+        prev1 = v;
     }
 
     let rc_bytes = enc.finish();
@@ -766,7 +789,7 @@ fn encode_bounded_payload(
     for eb in escapes {
         payload.extend_from_slice(&eb.to_le_bytes());
     }
-    (payload, recon)
+    payload
 }
 
 /// Decode one `CODEC_ALERT_BOUNDED` or `CODEC_UNIFORM_BOUNDED` `f64` channel payload into `dst`.
@@ -828,7 +851,8 @@ pub(crate) fn decode_bounded_f64_into_slice(
     let mut probs = SymbolProbs::new();
     let mut prev_zero = 1usize;
 
-    for i in 1..dst.len() {
+    let mut i = 1;
+    while i < dst.len() {
         let prev1 = dst[i - 1];
         let prev2 = if i >= 2 { dst[i - 2] } else { prev1 };
         let pred = predict_sample(mode, prev1, prev2, i);
@@ -837,6 +861,14 @@ pub(crate) fn decode_bounded_f64_into_slice(
         if is_nonzero == 0 {
             prev_zero = 1;
             dst[i] = pred;
+            i += 1;
+            // A delta hold predicts the same finite value indefinitely.
+            if mode == ENCODER_MODE_LAZY_DELTA && probs.p_zero[1] == 4080 {
+                while dst.len() - i >= 4 && dec.try_four_holds() {
+                    dst[i..i + 4].fill(pred);
+                    i += 4;
+                }
+            }
             continue;
         }
         prev_zero = 0;
@@ -860,6 +892,7 @@ pub(crate) fn decode_bounded_f64_into_slice(
             ]);
             esc_idx += 1;
             dst[i] = f64::from_bits(bits);
+            i += 1;
             continue;
         }
 
@@ -874,6 +907,7 @@ pub(crate) fn decode_bounded_f64_into_slice(
         }
         let q = if sign == 1 { -(mag as i64) } else { mag as i64 };
         dst[i] = pred + (q as f64) * step;
+        i += 1;
     }
     if esc_idx != escape_count {
         return Err(SeriesError::CorruptedStream(
@@ -966,7 +1000,7 @@ fn eval_ticks_with_phase(
     rule: &AlertRule,
     eval_step_ms: i64,
     phase_ms: i64,
-    mut on_tick: impl FnMut(i64, usize, usize, bool, AlertState),
+    mut on_tick: impl FnMut(AlertState),
 ) -> Result<(), SeriesError> {
     if timestamps.len() != values.len() {
         return Err(SeriesError::LengthMismatch);
@@ -981,13 +1015,53 @@ fn eval_ticks_with_phase(
         return Ok(());
     }
 
+    let mut pending_since = None;
+    for_each_window(timestamps, rule, eval_step_ms, phase_ms, |t, window| {
+        let Some((lo, hi)) = window else {
+            pending_since = None;
+            on_tick(AlertState::Inactive);
+            return;
+        };
+        let active = window_active(timestamps, values, lo, hi, rule);
+        let state = if !active {
+            pending_since = None;
+            AlertState::Inactive
+        } else {
+            let start = *pending_since.get_or_insert(t);
+            if t.saturating_sub(start) >= rule.hold_ms {
+                AlertState::Firing
+            } else {
+                AlertState::Pending
+            }
+        };
+        on_tick(state);
+    });
+    Ok(())
+}
+
+#[inline]
+fn window_active(ts: &[i64], values: &[f64], lo: usize, hi: usize, rule: &AlertRule) -> bool {
+    compute_window_agg(ts, values, lo, hi, rule.agg)
+        .is_some_and(|v| !v.is_nan() && rule.op.eval(v, rule.threshold))
+}
+
+// Callers have validated the rule, positive step and matching data lengths.
+fn for_each_window(
+    timestamps: &[i64],
+    rule: &AlertRule,
+    eval_step_ms: i64,
+    phase_ms: i64,
+    mut on_window: impl FnMut(i64, Option<(usize, usize)>),
+) {
+    if timestamps.is_empty() {
+        return;
+    }
     let n = timestamps.len();
     let t0 = timestamps[0].saturating_add(phase_ms.clamp(0, eval_step_ms - 1));
     let t_end = timestamps[n - 1];
     let mut t = t0;
     let mut lo = 0usize;
     let mut hi_excl = 0usize;
-    let mut pending_since: Option<i64> = None;
 
     while t <= t_end {
         while hi_excl < n && timestamps[hi_excl] <= t {
@@ -999,8 +1073,7 @@ fn eval_ticks_with_phase(
         }
 
         if lo >= hi_excl {
-            pending_since = None;
-            on_tick(t, 0, 0, false, AlertState::Inactive);
+            on_window(t, None);
             // Jump safely across long empty gaps without iterating billions of empty ticks.
             if hi_excl < n {
                 let next_ts = timestamps[hi_excl];
@@ -1017,30 +1090,13 @@ fn eval_ticks_with_phase(
             }
         }
 
-        let hi = hi_excl - 1;
-        let active = match compute_window_agg(timestamps, values, lo, hi, rule.agg) {
-            Some(agg_val) if !agg_val.is_nan() => rule.op.eval(agg_val, rule.threshold),
-            _ => false,
-        };
-        let state = if !active {
-            pending_since = None;
-            AlertState::Inactive
-        } else {
-            let start = *pending_since.get_or_insert(t);
-            if t.saturating_sub(start) >= rule.hold_ms {
-                AlertState::Firing
-            } else {
-                AlertState::Pending
-            }
-        };
-        on_tick(t, lo, hi, active, state);
+        on_window(t, Some((lo, hi_excl - 1)));
         let next = t.saturating_add(eval_step_ms);
         if next <= t {
             break;
         }
         t = next;
     }
-    Ok(())
 }
 
 /// Evaluate an [`AlertRule`] across `timestamps`/`values` at `eval_step_ms` intervals.
@@ -1051,16 +1107,9 @@ pub fn evaluate_alert_states(
     eval_step_ms: i64,
 ) -> Result<Vec<AlertState>, SeriesError> {
     let mut states = Vec::new();
-    eval_ticks_with_phase(
-        timestamps,
-        values,
-        rule,
-        eval_step_ms,
-        0,
-        |_, _, _, _, st| {
-            states.push(st);
-        },
-    )?;
+    eval_ticks_with_phase(timestamps, values, rule, eval_step_ms, 0, |st| {
+        states.push(st);
+    })?;
     Ok(states)
 }
 
@@ -1124,134 +1173,125 @@ fn apply_rule_budget(
             if phase >= eval_step_ms {
                 continue;
             }
-            let _ = eval_ticks_with_phase(
-                timestamps,
-                values,
-                rule,
-                eval_step_ms,
-                phase,
-                |_t, lo, hi, _act, _st| {
-                    if lo > hi {
-                        return;
+            for_each_window(timestamps, rule, eval_step_ms, phase, |_, window| {
+                // Preserve the v1 budget at gap ticks.
+                let (lo, hi) = window.unwrap_or((0, 0));
+                let Some(agg_val) = compute_window_agg(timestamps, values, lo, hi, rule.agg) else {
+                    return;
+                };
+                if !agg_val.is_finite() {
+                    for k in lo..=hi {
+                        b_lo[k] = 0.0;
+                        b_hi[k] = 0.0;
                     }
-                    let Some(agg_val) = compute_window_agg(timestamps, values, lo, hi, rule.agg)
-                    else {
-                        return;
-                    };
-                    if !agg_val.is_finite() {
-                        for k in lo..=hi {
-                            b_lo[k] = 0.0;
-                            b_hi[k] = 0.0;
-                        }
-                        return;
-                    }
-                    let nw = (hi - lo + 1) as f64;
-                    let scale = thr_scale.max(agg_val.abs());
-                    match rule.agg {
-                        AggKind::Last => {}
-                        AggKind::AvgOverTime => {
-                            let s = scale.max((agg_val * nw).abs());
-                            if agg_val < thr {
-                                let c = safe_margin(thr - agg_val, s);
-                                for k in lo..=hi {
-                                    tighten_hi(b_hi, k, c);
-                                }
-                            } else if agg_val > thr {
-                                let c = safe_margin(agg_val - thr, s);
-                                for k in lo..=hi {
-                                    tighten_lo(b_lo, k, c);
-                                }
-                            } else {
-                                for k in lo..=hi {
-                                    b_lo[k] = 0.0;
-                                    b_hi[k] = 0.0;
-                                }
+                    return;
+                }
+                let nw = (hi - lo + 1) as f64;
+                let scale = thr_scale.max(agg_val.abs());
+                match rule.agg {
+                    AggKind::Last => {}
+                    AggKind::AvgOverTime => {
+                        let s = scale.max((agg_val * nw).abs());
+                        if agg_val < thr {
+                            let c = safe_margin(thr - agg_val, s);
+                            for k in lo..=hi {
+                                tighten_hi(b_hi, k, c);
                             }
-                        }
-                        AggKind::SumOverTime => {
-                            if agg_val < thr {
-                                let c = safe_margin((thr - agg_val) / nw, scale);
-                                for k in lo..=hi {
-                                    tighten_hi(b_hi, k, c);
-                                }
-                            } else if agg_val > thr {
-                                let c = safe_margin((agg_val - thr) / nw, scale);
-                                for k in lo..=hi {
-                                    tighten_lo(b_lo, k, c);
-                                }
-                            } else {
-                                for k in lo..=hi {
-                                    b_lo[k] = 0.0;
-                                    b_hi[k] = 0.0;
-                                }
+                        } else if agg_val > thr {
+                            let c = safe_margin(agg_val - thr, s);
+                            for k in lo..=hi {
+                                tighten_lo(b_lo, k, c);
                             }
-                        }
-                        AggKind::MinOverTime => {
-                            if agg_val < thr {
-                                if let Some((mi, _)) = values[lo..=hi]
-                                    .iter()
-                                    .enumerate()
-                                    .min_by(|a, b| a.1.total_cmp(b.1))
-                                {
-                                    tighten_hi(b_hi, lo + mi, safe_margin(thr - agg_val, scale));
-                                }
-                            } else if agg_val > thr {
-                                let c = safe_margin(agg_val - thr, scale);
-                                for k in lo..=hi {
-                                    tighten_lo(b_lo, k, c);
-                                }
-                            } else {
-                                for k in lo..=hi {
-                                    b_lo[k] = 0.0;
-                                    b_hi[k] = 0.0;
-                                }
-                            }
-                        }
-                        AggKind::MaxOverTime => {
-                            if agg_val > thr {
-                                if let Some((mi, _)) = values[lo..=hi]
-                                    .iter()
-                                    .enumerate()
-                                    .max_by(|a, b| a.1.total_cmp(b.1))
-                                {
-                                    tighten_lo(b_lo, lo + mi, safe_margin(agg_val - thr, scale));
-                                }
-                            } else if agg_val < thr {
-                                let c = safe_margin(thr - agg_val, scale);
-                                for k in lo..=hi {
-                                    tighten_hi(b_hi, k, c);
-                                }
-                            } else {
-                                for k in lo..=hi {
-                                    b_lo[k] = 0.0;
-                                    b_hi[k] = 0.0;
-                                }
-                            }
-                        }
-                        AggKind::Rate => {
-                            let dt_ms = timestamps[hi].saturating_sub(timestamps[lo]);
-                            if dt_ms > 0 {
-                                let dt_sec = (dt_ms as f64) / 1000.0;
-                                let s = scale.max(values[lo].abs()).max(values[hi].abs());
-                                if agg_val < thr {
-                                    let c = safe_margin((thr - agg_val) * dt_sec * 0.5, s);
-                                    tighten_hi(b_hi, hi, c);
-                                    tighten_lo(b_lo, lo, c);
-                                } else if agg_val > thr {
-                                    let c = safe_margin((agg_val - thr) * dt_sec * 0.5, s);
-                                    tighten_lo(b_lo, hi, c);
-                                    tighten_hi(b_hi, lo, c);
-                                } else {
-                                    b_lo[lo] = 0.0;
-                                    b_hi[lo] = 0.0;
-                                    b_lo[hi] = 0.0;
-                                    b_hi[hi] = 0.0;
-                                }
+                        } else {
+                            for k in lo..=hi {
+                                b_lo[k] = 0.0;
+                                b_hi[k] = 0.0;
                             }
                         }
                     }
-                },
-            );
+                    AggKind::SumOverTime => {
+                        if agg_val < thr {
+                            let c = safe_margin((thr - agg_val) / nw, scale);
+                            for k in lo..=hi {
+                                tighten_hi(b_hi, k, c);
+                            }
+                        } else if agg_val > thr {
+                            let c = safe_margin((agg_val - thr) / nw, scale);
+                            for k in lo..=hi {
+                                tighten_lo(b_lo, k, c);
+                            }
+                        } else {
+                            for k in lo..=hi {
+                                b_lo[k] = 0.0;
+                                b_hi[k] = 0.0;
+                            }
+                        }
+                    }
+                    AggKind::MinOverTime => {
+                        if agg_val < thr {
+                            if let Some((mi, _)) = values[lo..=hi]
+                                .iter()
+                                .enumerate()
+                                .min_by(|a, b| a.1.total_cmp(b.1))
+                            {
+                                tighten_hi(b_hi, lo + mi, safe_margin(thr - agg_val, scale));
+                            }
+                        } else if agg_val > thr {
+                            let c = safe_margin(agg_val - thr, scale);
+                            for k in lo..=hi {
+                                tighten_lo(b_lo, k, c);
+                            }
+                        } else {
+                            for k in lo..=hi {
+                                b_lo[k] = 0.0;
+                                b_hi[k] = 0.0;
+                            }
+                        }
+                    }
+                    AggKind::MaxOverTime => {
+                        if agg_val > thr {
+                            if let Some((mi, _)) = values[lo..=hi]
+                                .iter()
+                                .enumerate()
+                                .max_by(|a, b| a.1.total_cmp(b.1))
+                            {
+                                tighten_lo(b_lo, lo + mi, safe_margin(agg_val - thr, scale));
+                            }
+                        } else if agg_val < thr {
+                            let c = safe_margin(thr - agg_val, scale);
+                            for k in lo..=hi {
+                                tighten_hi(b_hi, k, c);
+                            }
+                        } else {
+                            for k in lo..=hi {
+                                b_lo[k] = 0.0;
+                                b_hi[k] = 0.0;
+                            }
+                        }
+                    }
+                    AggKind::Rate => {
+                        let dt_ms = timestamps[hi].saturating_sub(timestamps[lo]);
+                        if dt_ms > 0 {
+                            let dt_sec = (dt_ms as f64) / 1000.0;
+                            let s = scale.max(values[lo].abs()).max(values[hi].abs());
+                            if agg_val < thr {
+                                let c = safe_margin((thr - agg_val) * dt_sec * 0.5, s);
+                                tighten_hi(b_hi, hi, c);
+                                tighten_lo(b_lo, lo, c);
+                            } else if agg_val > thr {
+                                let c = safe_margin((agg_val - thr) * dt_sec * 0.5, s);
+                                tighten_lo(b_lo, hi, c);
+                                tighten_hi(b_hi, lo, c);
+                            } else {
+                                b_lo[lo] = 0.0;
+                                b_hi[lo] = 0.0;
+                                b_lo[hi] = 0.0;
+                                b_hi[hi] = 0.0;
+                            }
+                        }
+                    }
+                }
+            });
         }
     }
 }
@@ -1592,8 +1632,8 @@ fn apply_sample_aligned_budget(
     }
 }
 
-fn choose_block_step(b_lo: &[f64], b_hi: &[f64]) -> f64 {
-    let mut finite_budgets: Vec<f64> = Vec::new();
+fn choose_block_step(b_lo: &[f64], b_hi: &[f64], finite_budgets: &mut Vec<f64>) -> f64 {
+    finite_budgets.clear();
     for i in 1..b_lo.len() {
         let lo = b_lo[i];
         let hi = b_hi[i];
@@ -1613,10 +1653,10 @@ fn choose_block_step(b_lo: &[f64], b_hi: &[f64]) -> f64 {
     if finite_budgets.is_empty() {
         return 0.0;
     }
-    finite_budgets.sort_by(|a, b| a.total_cmp(b));
     // Pick a lower-quartile step so most non-zero deviations stay inside 1..=63 steps.
     let q_idx = finite_budgets.len() / 4;
-    (finite_budgets[q_idx] * 0.99).max(f64::MIN_POSITIVE)
+    let (_, q, _) = finite_budgets.select_nth_unstable_by(q_idx, f64::total_cmp);
+    (*q * 0.99).max(f64::MIN_POSITIVE)
 }
 
 fn verify_block_rules(
@@ -1639,46 +1679,38 @@ fn verify_block_rules(
             }
             // Align local evaluation phase with the global `t0 + phase_off` tick grid.
             let target_first = global_t0.saturating_add(phase_off);
-            let local_phase = (target_first - slice_t0).rem_euclid(eval_step_ms);
+            let local_phase = (i128::from(target_first) - i128::from(slice_t0))
+                .rem_euclid(i128::from(eval_step_ms)) as i64;
 
-            let mut orig_ticks: Vec<(i64, usize, usize, bool, AlertState)> = Vec::new();
-            let _ = eval_ticks_with_phase(
-                ts,
-                raw,
-                rule,
-                eval_step_ms,
-                local_phase,
-                |t, lo, hi, act, st| orig_ticks.push((t, lo, hi, act, st)),
-            );
-            let mut rec_ticks: Vec<(bool, AlertState)> = Vec::with_capacity(orig_ticks.len());
-            let _ = eval_ticks_with_phase(
-                ts,
-                recon,
-                rule,
-                eval_step_ms,
-                local_phase,
-                |_, _, _, act, st| rec_ticks.push((act, st)),
-            );
-            for (orig, &(r_act, r_st)) in orig_ticks.iter().zip(rec_ticks.iter()) {
-                if orig.3 != r_act || orig.4 != r_st {
-                    let lo = orig.1.max(blk_offset_in_slice);
-                    let hi = orig.2.max(blk_offset_in_slice);
-                    if lo <= hi && hi < raw.len() {
-                        return Some((lo - blk_offset_in_slice, hi - blk_offset_in_slice));
+            // Identical activity on the same tick grid implies identical
+            // pending/firing state by induction, including resets on empty ticks.
+            let mut mismatch = None;
+            for_each_window(ts, rule, eval_step_ms, local_phase, |_, window| {
+                if let Some((lo, hi)) = window {
+                    if mismatch.is_none()
+                        && window_active(ts, raw, lo, hi, rule)
+                            != window_active(ts, recon, lo, hi, rule)
+                    {
+                        mismatch = Some((
+                            lo.saturating_sub(blk_offset_in_slice),
+                            hi.saturating_sub(blk_offset_in_slice),
+                        ));
                     }
-                    return Some((0, raw.len() - blk_offset_in_slice - 1));
                 }
+            });
+            if mismatch.is_some() {
+                return mismatch;
             }
         }
     }
     None
 }
 
-fn encode_dexor_fallback(
+fn encode_dexor_fallback<'a>(
     slice: &[f64],
-    bit_scratch: &mut VecBitWriter,
-    xor_scratch: &mut VecBitWriter,
-) -> Result<(u8, Vec<u8>, u32), SeriesError> {
+    bit_scratch: &'a mut VecBitWriter,
+    xor_scratch: &'a mut VecBitWriter,
+) -> Result<(u8, &'a [u8], u32), SeriesError> {
     bit_scratch.clear();
     let first_bits = slice[0].to_bits();
     let mut chosen_codec = CODEC_DEXOR;
@@ -1703,7 +1735,7 @@ fn encode_dexor_fallback(
         bit_scratch
     };
     let bit_len = u32::try_from(active.bits_written()).map_err(|_| SeriesError::Overflow)?;
-    Ok((chosen_codec, active.as_bytes().to_vec(), bit_len))
+    Ok((chosen_codec, active.as_bytes(), bit_len))
 }
 
 #[inline]
@@ -1845,8 +1877,8 @@ pub fn pack_f64_bounded(
     let mut blocks = Vec::new();
     let mut bit_scratch = VecBitWriter::with_capacity(block_samples as usize * 4);
     let mut xor_scratch = VecBitWriter::new();
-    let mut recon_channels: Vec<Vec<f64>> =
-        channels.iter().map(|_| Vec::with_capacity(n)).collect();
+    let mut lower_budget = Vec::with_capacity(block_samples as usize);
+    let mut quartile = Vec::with_capacity(block_samples as usize);
 
     let bs = block_samples as usize;
     let global_t0 = timestamps.first().copied().unwrap_or(0);
@@ -1878,56 +1910,57 @@ pub fn pack_f64_bounded(
                     payload.push(codec_id);
                     payload.extend_from_slice(&first_bits.to_le_bytes());
                     payload.extend_from_slice(&bit_len.to_le_bytes());
-                    payload.extend_from_slice(&bytes);
+                    payload.extend_from_slice(bytes);
                     channel_minmax.push(compute_minmax_f64(raw_blk));
-                    recon_channels[c].extend_from_slice(raw_blk);
                 }
                 ChannelBound::AlertPreserving { .. } | ChannelBound::UniformAbs { .. } => {
                     let target_codec = match bounds[c] {
                         ChannelBound::UniformAbs { .. } => CODEC_UNIFORM_BOUNDED,
                         _ => CODEC_ALERT_BOUNDED,
                     };
-                    let mut b_lo = ch_b_lo[c][start..end].to_vec();
-                    let mut b_hi = ch_b_hi[c][start..end].to_vec();
-                    let mut chosen: Option<(u8, Vec<u8>, u32, Vec<f64>)> = None;
+                    // Reuse consumed lower budgets for reconstructed history.
+                    // Copy just this block's budget so repair can retry in place.
+                    let history = &mut ch_b_lo[c];
+                    lower_budget.clear();
+                    lower_budget.extend_from_slice(&history[start..end]);
+                    let b_lo = lower_budget.as_mut_slice();
+                    let b_hi = &mut ch_b_hi[c][start..end];
+                    let mut chosen = None;
 
                     for _pass in 0..MAX_REPAIR_PASSES {
-                        let step = choose_block_step(&b_lo, &b_hi);
-                        let (p0, _) = encode_bounded_payload(
+                        let step = choose_block_step(b_lo, b_hi, &mut quartile);
+                        let p0 = encode_bounded_payload(
                             raw_blk,
-                            &b_lo,
-                            &b_hi,
+                            b_lo,
+                            b_hi,
                             ENCODER_MODE_LAZY_DELTA,
                             step,
                         );
-                        let (p1, _) = encode_bounded_payload(
+                        let p1 = encode_bounded_payload(
                             raw_blk,
-                            &b_lo,
-                            &b_hi,
+                            b_lo,
+                            b_hi,
                             ENCODER_MODE_LAZY_LINEAR,
                             step,
                         );
                         let best_payload = if p1.len() < p0.len() { p1 } else { p0 };
 
                         // Mandatory decode-verify-repair pass on decoded values + finalized halo.
-                        let mut dec_blk = vec![0.0f64; raw_blk.len()];
-                        decode_bounded_f64_into_slice(first_bits, &best_payload, &mut dec_blk)?;
-
-                        let mut full_raw = Vec::with_capacity(end - halo_start);
-                        let mut full_rec = Vec::with_capacity(end - halo_start);
-                        full_raw.extend_from_slice(&channels[c][halo_start..end]);
-                        full_rec.extend_from_slice(&recon_channels[c][halo_start..start]);
-                        full_rec.extend_from_slice(&dec_blk);
-
-                        if let Some((bad_lo, bad_hi)) = verify_block_rules(
+                        decode_bounded_f64_into_slice(
+                            first_bits,
+                            &best_payload,
+                            &mut history[start..end],
+                        )?;
+                        let mismatch = verify_block_rules(
                             &timestamps[halo_start..end],
-                            &full_raw,
-                            &full_rec,
+                            &channels[c][halo_start..end],
+                            &history[halo_start..end],
                             global_t0,
                             start - halo_start,
                             &per_ch_rules[c],
                             eval_step_ms,
-                        ) {
+                        );
+                        if let Some((bad_lo, bad_hi)) = mismatch {
                             let mut tightened = false;
                             for k in bad_lo..=bad_hi {
                                 if b_lo[k] != 0.0 || b_hi[k] != 0.0 {
@@ -1946,31 +1979,47 @@ pub fn pack_f64_bounded(
                             .ok()
                             .and_then(|l| l.checked_mul(8))
                             .ok_or(SeriesError::Overflow)?;
-                        chosen = Some((target_codec, best_payload, bit_len, dec_blk));
+                        chosen = Some((best_payload, bit_len));
                         break;
                     }
 
-                    // Always keep lossless fallback if repair exhausted or lossless is strictly smaller.
-                    let (lossless_codec, lossless_bytes, lossless_bits) =
-                        encode_dexor_fallback(raw_blk, &mut bit_scratch, &mut xor_scratch)?;
-                    let (final_codec, final_bytes, final_bits, final_recon) = match chosen {
-                        Some((bc, bb, bbits, brec)) if bb.len() < lossless_bytes.len() => {
-                            (bc, bb, bbits, brec)
+                    // Both lossless codecs require at least one bit after the
+                    // first sample for every value, including exact repeats.
+                    // On ties we still run the trial and prefer lossless.
+                    let min_bytes = (raw_blk.len() - 1).div_ceil(8);
+                    let lossless = if chosen
+                        .as_ref()
+                        .is_some_and(|(bytes, _)| bytes.len() < min_bytes)
+                    {
+                        None
+                    } else {
+                        Some(encode_dexor_fallback(
+                            raw_blk,
+                            &mut bit_scratch,
+                            &mut xor_scratch,
+                        )?)
+                    };
+                    let (final_codec, final_bytes, final_bits) = match lossless {
+                        Some((codec, bytes, bits))
+                            if chosen
+                                .as_ref()
+                                .is_none_or(|(bounded, _)| bytes.len() <= bounded.len()) =>
+                        {
+                            history[start..end].copy_from_slice(raw_blk);
+                            (codec, bytes, bits)
                         }
-                        _ => (
-                            lossless_codec,
-                            lossless_bytes,
-                            lossless_bits,
-                            raw_blk.to_vec(),
-                        ),
+                        _ => {
+                            let (bytes, bits) =
+                                chosen.as_ref().expect("verified bounded candidate");
+                            (target_codec, bytes.as_slice(), *bits)
+                        }
                     };
 
                     payload.push(final_codec);
                     payload.extend_from_slice(&first_bits.to_le_bytes());
                     payload.extend_from_slice(&final_bits.to_le_bytes());
-                    payload.extend_from_slice(&final_bytes);
-                    channel_minmax.push(compute_minmax_f64(&final_recon));
-                    recon_channels[c].extend_from_slice(&final_recon);
+                    payload.extend_from_slice(final_bytes);
+                    channel_minmax.push(compute_minmax_f64(&history[start..end]));
                 }
             }
         }
@@ -2097,7 +2146,7 @@ pub fn verify_archive_alerts(
                 rule,
                 eval_step_ms,
                 phase,
-                |_, _, _, _, st| orig_states.push(st),
+                |st| orig_states.push(st),
             )?;
             let mut rec_states = Vec::new();
             eval_ticks_with_phase(
@@ -2106,7 +2155,7 @@ pub fn verify_archive_alerts(
                 rule,
                 eval_step_ms,
                 phase,
-                |_, _, _, _, st| rec_states.push(st),
+                |st| rec_states.push(st),
             )?;
             if orig_states != rec_states {
                 return Err(SeriesError::CorruptedStream(
@@ -2121,6 +2170,40 @@ pub fn verify_archive_alerts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn four_holds_match_scalar_at_range_and_code_boundaries() {
+        for low in [0u32, 0x12ff_ffff, 0xffff_fffe] {
+            for range in [RC_TOP, 2 * RC_TOP, u32::MAX] {
+                for distance in [0, range / 2, range - 1] {
+                    let make = || RangeDecoder {
+                        low,
+                        range,
+                        code: low.wrapping_add(distance),
+                        data: &[],
+                        pos: 0,
+                        zero_pad_reads: 0,
+                    };
+                    let mut fast = make();
+                    if fast.try_four_holds() {
+                        let mut scalar = make();
+                        let mut p = 4080;
+                        for _ in 0..4 {
+                            assert_eq!(scalar.decode_bit(&mut p).unwrap(), 0);
+                        }
+                        assert_eq!(
+                            (fast.low, fast.range, fast.code),
+                            (scalar.low, scalar.range, scalar.code)
+                        );
+                        assert_eq!(scalar.zero_pad_reads, 0);
+                        assert_eq!(p, 4080);
+                    } else {
+                        assert_eq!((fast.low, fast.range), (low, range));
+                    }
+                }
+            }
+        }
+    }
 
     fn make_step_trace(n: usize, step_ms: i64) -> (Vec<i64>, Vec<f64>) {
         let mut ts = Vec::with_capacity(n);

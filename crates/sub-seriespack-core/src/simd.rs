@@ -6,6 +6,8 @@
 //! with its scalar counterpart and preserves `SSP1` v1 wire compatibility.
 //!
 //! Architecture design:
+//! - Bare-metal x86_64-unknown-none uses the scalar paths. Its soft-float ABI
+//!   prohibits compiling even unreachable SSE/AVX target-feature functions.
 //! - Whole-block `#[target_feature(enable = "avx2")]` wrappers hoist runtime feature detection
 //!   to ONE check per 1,024-sample block, eliminating inner-loop cross-feature ABI spills and
 //!   `vzeroupper` penalties while keeping 256-bit YMM execution free of Skylake-SP ZMM
@@ -16,33 +18,67 @@
 
 #![cfg(feature = "simd")]
 
-#[cfg(all(feature = "alloc", target_arch = "x86_64"))]
+#[cfg(all(feature = "alloc", target_arch = "x86_64", not(target_os = "none")))]
 use crate::bits::{BitReader, SliceBitReader, VecBitWriter};
-#[cfg(all(feature = "alloc", target_arch = "x86_64"))]
+#[cfg(all(feature = "alloc", target_arch = "x86_64", not(target_os = "none")))]
 use crate::decimal::{
     compute_alpha_pair_f64, F64_MAX_EXACT_INT, L_BAR, MAX_DELTA_F64, POW10_I64, Q_BIAS, Q_MAX,
     Q_MIN,
 };
 use crate::decimal::{POW10_F32, POW10_F64};
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(
+    all(target_arch = "x86_64", not(target_os = "none")),
+    target_arch = "aarch64"
+))]
 use crate::decimal::{RECIP10_HI_F64, RECIP10_LO_F64};
-#[cfg(all(feature = "alloc", target_arch = "x86_64"))]
+#[cfg(all(feature = "alloc", target_arch = "x86_64", not(target_os = "none")))]
 use crate::dexor::{
     cold_corrupted, cold_corrupted_or_eof, cold_corrupted_or_eof_after, cold_eof, read_suffix_fast,
     DeXorValueStateF64, EX_BYPASS_THRESHOLD, EX_MAX_EL_F64, EX_RHO,
 };
-#[cfg(all(feature = "alloc", target_arch = "x86_64"))]
+#[cfg(all(feature = "alloc", target_arch = "x86_64", not(target_os = "none")))]
 use crate::error::SeriesError;
+
+// Keep each dispatch predicate identical across runtime and static builds.
+#[cfg(all(target_arch = "x86_64", not(target_os = "none")))]
+macro_rules! x86_has {
+    ($($feature:tt),+) => {{
+        #[cfg(feature="std")]
+        { $(std::arch::is_x86_feature_detected!($feature))&&+ }
+        #[cfg(not(feature="std"))]
+        { cfg!(all($(target_feature=$feature),+)) }
+    }};
+}
+
+/// Return nearest and truncated integers after one shared range check.
+/// The encoder needs only the first result and inlining removes the other
+/// conversion. Prefix reconstruction uses both.
+#[inline(always)]
+pub(crate) fn scaled_integers(x: f64) -> Option<(i64, i64)> {
+    if x.abs() < crate::decimal::MAX_SCALED_INT_F64 {
+        let rounded = x + 0.5_f64.copysign(x);
+        // SAFETY: the ordered comparison excludes NaN and infinity and
+        // bounds both operands by 2^52, strictly inside the i64 range.
+        Some(unsafe {
+            (
+                rounded.to_int_unchecked::<i64>(),
+                x.to_int_unchecked::<i64>(),
+            )
+        })
+    } else {
+        None
+    }
+}
 
 /// Exact magic bias `2^52 + 2^51` (`0x4338_0000_0000_0000`) for signed `i64 <-> f64`
 /// conversion when `|v| < 2^51`.
 #[cfg(any(
-    target_arch = "x86_64",
+    all(target_arch = "x86_64", not(target_os = "none")),
     all(target_arch = "wasm32", target_feature = "simd128")
 ))]
 const MAGIC_BIAS_I64: i64 = 0x4338_0000_0000_0000_u64 as i64;
 #[cfg(any(
-    target_arch = "x86_64",
+    all(target_arch = "x86_64", not(target_os = "none")),
     all(target_arch = "wasm32", target_feature = "simd128")
 ))]
 const MAGIC_BIAS_F64: f64 = f64::from_bits(0x4338_0000_0000_0000);
@@ -67,7 +103,7 @@ pub fn fma_div_pow10_f64(v: f64, k: usize) -> f64 {
     if k == 0 || v == 0.0 {
         return v;
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(target_os = "none")))]
     {
         if k <= 20 && has_avx2_fma() {
             // SAFETY: AVX2 + FMA availability verified by `has_avx2_fma()`.
@@ -87,12 +123,18 @@ pub fn fma_div_pow10_f64(v: f64, k: usize) -> f64 {
 /// Hardware-accelerated CRC-32C update returning `Some(new_state)` when supported on the
 /// current CPU, or `None` to fall back to pure-Rust slicing-by-8.
 ///
-/// Uses 3-way pipelined SSE4.2 + `pclmulqdq` recombination on x86_64 for buffers `>= 384 B`,
+/// Uses optional AVX-512 VPCLMULQDQ folding for buffers `>= 2048 B`,
+/// 3-way pipelined SSE4.2 + `pclmulqdq` on x86_64 for buffers `>= 384 B`,
 /// single-lane SSE4.2 for smaller buffers, and AArch64 `__crc32cd` on ARM64.
 #[inline]
 pub fn crc32c_update_hw(state: u32, data: &[u8]) -> Option<u32> {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(target_os = "none")))]
     {
+        #[cfg(feature = "avx512")]
+        if data.len() >= 2048 && has_sse42() && has_avx2() && has_vpclmul512() {
+            // SAFETY: checked SSE4.2, AVX2, AVX-512F and VPCLMULQDQ, length >= 272.
+            return Some(unsafe { crc32c_vpclmul(state, data) });
+        }
         if data.len() >= 384 && has_sse42_pclmulqdq() {
             // SAFETY: SSE4.2 and PCLMULQDQ verified by `has_sse42_pclmulqdq()`.
             return Some(unsafe { crc32c_x86_sse42_pclmul(state, data) });
@@ -122,7 +164,7 @@ pub(crate) fn try_decode_f64_block_simd(
     inp: &mut crate::bits::SliceBitReader<'_>,
     dst: &mut [f64],
 ) -> Option<Result<(), crate::error::SeriesError>> {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(target_os = "none")))]
     {
         if dst.len() >= 8 {
             if has_avx2_fma() {
@@ -149,7 +191,7 @@ pub(crate) fn try_encode_f64_block_simd(
     slice: &[f64],
     out: &mut crate::bits::VecBitWriter,
 ) -> Option<Result<(), crate::error::SeriesError>> {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(target_os = "none")))]
     {
         if slice.len() >= 8 {
             if has_avx2_fma() {
@@ -178,7 +220,7 @@ pub fn convert_i64_scaled_f64(ints: &[i64], q: i8, dst: &mut [f64]) {
         dst.len(),
         "ints and dst slices must have equal length"
     );
-    #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+    #[cfg(all(target_arch = "x86_64", not(target_os = "none"), feature = "avx512"))]
     {
         if ints.len() >= 8 && has_avx512_dq_vl() {
             // SAFETY: `ints.len() == dst.len()` asserted above; AVX-512F/DQ/VL verified.
@@ -186,7 +228,7 @@ pub fn convert_i64_scaled_f64(ints: &[i64], q: i8, dst: &mut [f64]) {
             return;
         }
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(target_os = "none")))]
     {
         if ints.len() >= 4 && q.unsigned_abs() <= 20 && has_avx2_fma() {
             // SAFETY: `ints.len() == dst.len()` asserted above; AVX2 + FMA verified.
@@ -262,14 +304,14 @@ pub fn convert_i64_scaled_f32(ints: &[i64], q: i8, dst: &mut [f32]) {
 /// bit-for-bit identically via `decimal_to_f64(out_ints[k], q).to_bits() == vals[k].to_bits()`.
 #[inline]
 pub fn batch_exact_int_at_q_f64_x8(vals: &[f64; 8], q: i8, out_ints: &mut [i64; 8]) -> u8 {
-    #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+    #[cfg(all(target_arch = "x86_64", not(target_os = "none"), feature = "avx512"))]
     {
         if has_avx512_dq_vl() {
             // SAFETY: AVX-512F + AVX-512DQ + AVX-512VL verified by `has_avx512_dq_vl()`.
             return unsafe { batch_exact_int_at_q_f64_avx512(vals, q, out_ints) };
         }
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(target_os = "none")))]
     {
         if q.unsigned_abs() <= 20 && has_avx2_fma() {
             // SAFETY: AVX2 + FMA availability verified by `has_avx2_fma()`.
@@ -294,18 +336,120 @@ pub fn batch_exact_int_at_q_f64_x8(vals: &[f64; 8], q: i8, out_ints: &mut [i64; 
     mask
 }
 
+// Keep lane order out of the signed-zero tie break. These paths replace
+// scalar scans, which select the first zero when an extremum is zero.
+#[cfg(any(
+    all(target_arch = "x86_64", not(target_os = "none")),
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+fn finish_extrema(slice: &[f64], min: [f64; 2], max: [f64; 2]) -> (f64, f64) {
+    let mut lo = min[0].min(min[1]);
+    let mut hi = max[0].max(max[1]);
+    if slice.len() % 2 == 1 {
+        let v = slice[slice.len() - 1];
+        lo = lo.min(v);
+        hi = hi.max(v);
+    }
+    if lo > hi {
+        return (f64::NAN, f64::NAN);
+    }
+    if lo == 0. || hi == 0. {
+        if let Some(&zero) = slice.iter().find(|&&v| v == 0.) {
+            if lo == 0. {
+                lo = zero;
+            }
+            if hi == 0. {
+                hi = zero;
+            }
+        }
+    }
+    (lo, hi)
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_os = "none")))]
+#[target_feature(enable = "sse2")]
+unsafe fn minmax_sse2(slice: &[f64]) -> (f64, f64) {
+    use core::arch::x86_64::*;
+    let mut lo = _mm_set1_pd(f64::INFINITY);
+    let mut hi = _mm_set1_pd(f64::NEG_INFINITY);
+    for pair in slice.chunks_exact(2) {
+        // SAFETY: exactly two doubles. MINPD/MAXPD retain the second
+        // operand on unordered comparisons.
+        let v = unsafe { _mm_loadu_pd(pair.as_ptr()) };
+        lo = _mm_min_pd(v, lo);
+        hi = _mm_max_pd(v, hi);
+    }
+    let unpack = |v| [_mm_cvtsd_f64(v), _mm_cvtsd_f64(_mm_unpackhi_pd(v, v))];
+    finish_extrema(slice, unpack(lo), unpack(hi))
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn minmax_neon(slice: &[f64]) -> (f64, f64) {
+    use core::arch::aarch64::*;
+    let mut lo = vdupq_n_f64(f64::INFINITY);
+    let mut hi = vdupq_n_f64(f64::NEG_INFINITY);
+    for pair in slice.chunks_exact(2) {
+        // SAFETY: exactly two doubles. Ordered compares also ignore signaling NaNs.
+        let v = unsafe { vld1q_f64(pair.as_ptr()) };
+        lo = vbslq_f64(vcltq_f64(v, lo), v, lo);
+        hi = vbslq_f64(vcgtq_f64(v, hi), v, hi);
+    }
+    finish_extrema(
+        slice,
+        [vgetq_lane_f64::<0>(lo), vgetq_lane_f64::<1>(lo)],
+        [vgetq_lane_f64::<0>(hi), vgetq_lane_f64::<1>(hi)],
+    )
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[target_feature(enable = "simd128")]
+unsafe fn minmax_wasm(slice: &[f64]) -> (f64, f64) {
+    use core::arch::wasm32::*;
+    let mut lo = f64x2_splat(f64::INFINITY);
+    let mut hi = f64x2_splat(f64::NEG_INFINITY);
+    for pair in slice.chunks_exact(2) {
+        // SAFETY: exactly 16 bytes. Pseudo-min/max keep the first
+        // operand on unordered comparisons.
+        let v = unsafe { v128_load(pair.as_ptr().cast()) };
+        lo = f64x2_pmin(lo, v);
+        hi = f64x2_pmax(hi, v);
+    }
+    finish_extrema(
+        slice,
+        [f64x2_extract_lane::<0>(lo), f64x2_extract_lane::<1>(lo)],
+        [f64x2_extract_lane::<0>(hi), f64x2_extract_lane::<1>(hi)],
+    )
+}
+
 /// NaN-safe `(min, max)` scan over `slice` (returns `(NaN, NaN)` if all entries are `NaN`).
 #[inline]
 pub fn minmax_f64(slice: &[f64]) -> (f64, f64) {
     if slice.is_empty() {
         return (f64::NAN, f64::NAN);
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(target_os = "none")))]
     {
         if slice.len() >= 8 && has_avx2() {
             // SAFETY: AVX2 availability verified by `has_avx2()`.
             return unsafe { minmax_f64_avx2(slice) };
         }
+    }
+    if slice.len() >= 8 {
+        #[cfg(all(target_arch = "x86_64", not(target_os = "none")))]
+        if x86_has!("sse2") {
+            // SAFETY: SSE2 checked, kernel uses complete pairs only.
+            return unsafe { minmax_sse2(slice) };
+        }
+        #[cfg(target_arch = "aarch64")]
+        if has_neon() {
+            // SAFETY: NEON checked, kernel uses complete pairs only.
+            return unsafe { minmax_neon(slice) };
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        // SAFETY: simd128 checked at compile time. Only complete pairs are loaded.
+        return unsafe { minmax_wasm(slice) };
     }
     minmax_f64_scalar(slice)
 }
@@ -336,14 +480,14 @@ pub fn fill_arithmetic_i64(dst: &mut [i64], mut prev_ts: i64, delta: i64) -> i64
     if dst.is_empty() {
         return prev_ts;
     }
-    #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+    #[cfg(all(target_arch = "x86_64", not(target_os = "none"), feature = "avx512"))]
     {
         if dst.len() >= 16 && has_avx512_dq_vl() {
             // SAFETY: AVX-512F + AVX-512DQ + AVX-512VL verified by `has_avx512_dq_vl()`.
             return unsafe { fill_arithmetic_i64_avx512(dst, prev_ts, delta) };
         }
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(target_os = "none")))]
     {
         if dst.len() >= 8 && has_avx2() {
             // SAFETY: AVX2 availability verified by `has_avx2()`.
@@ -414,122 +558,40 @@ fn minmax_f64_scalar(slice: &[f64]) -> (f64, f64) {
 // Runtime / compile-time feature detection
 // ---------------------------------------------------------------------------
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "none")))]
 #[inline(always)]
 fn has_sse42() -> bool {
-    #[cfg(target_feature = "sse4.2")]
-    {
-        true
-    }
-    #[cfg(all(not(target_feature = "sse4.2"), feature = "std"))]
-    {
-        std::arch::is_x86_feature_detected!("sse4.2")
-    }
-    #[cfg(all(not(target_feature = "sse4.2"), not(feature = "std")))]
-    {
-        false
-    }
+    x86_has!("sse4.2")
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "none")))]
 #[inline(always)]
 fn has_sse42_pclmulqdq() -> bool {
-    #[cfg(all(target_feature = "sse4.2", target_feature = "pclmulqdq"))]
-    {
-        true
-    }
-    #[cfg(all(
-        not(all(target_feature = "sse4.2", target_feature = "pclmulqdq")),
-        feature = "std"
-    ))]
-    {
-        std::arch::is_x86_feature_detected!("sse4.2")
-            && std::arch::is_x86_feature_detected!("pclmulqdq")
-    }
-    #[cfg(all(
-        not(all(target_feature = "sse4.2", target_feature = "pclmulqdq")),
-        not(feature = "std")
-    ))]
-    {
-        false
-    }
+    x86_has!("sse4.2", "pclmulqdq")
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "none")))]
 #[inline(always)]
 fn has_avx2_fma() -> bool {
-    #[cfg(all(target_feature = "avx2", target_feature = "fma"))]
-    {
-        true
-    }
-    #[cfg(all(
-        not(all(target_feature = "avx2", target_feature = "fma")),
-        feature = "std"
-    ))]
-    {
-        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
-    }
-    #[cfg(all(
-        not(all(target_feature = "avx2", target_feature = "fma")),
-        not(feature = "std")
-    ))]
-    {
-        false
-    }
+    x86_has!("avx2", "fma")
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "none")))]
 #[inline(always)]
 fn has_avx2() -> bool {
-    #[cfg(target_feature = "avx2")]
-    {
-        true
-    }
-    #[cfg(all(not(target_feature = "avx2"), feature = "std"))]
-    {
-        std::arch::is_x86_feature_detected!("avx2")
-    }
-    #[cfg(all(not(target_feature = "avx2"), not(feature = "std")))]
-    {
-        false
-    }
+    x86_has!("avx2")
 }
 
-#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[cfg(all(target_arch = "x86_64", not(target_os = "none"), feature = "avx512"))]
 #[inline(always)]
 fn has_avx512_dq_vl() -> bool {
-    #[cfg(all(
-        target_feature = "avx512f",
-        target_feature = "avx512dq",
-        target_feature = "avx512vl"
-    ))]
-    {
-        true
-    }
-    #[cfg(all(
-        not(all(
-            target_feature = "avx512f",
-            target_feature = "avx512dq",
-            target_feature = "avx512vl"
-        )),
-        feature = "std"
-    ))]
-    {
-        std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512dq")
-            && std::arch::is_x86_feature_detected!("avx512vl")
-    }
-    #[cfg(all(
-        not(all(
-            target_feature = "avx512f",
-            target_feature = "avx512dq",
-            target_feature = "avx512vl"
-        )),
-        not(feature = "std")
-    ))]
-    {
-        false
-    }
+    x86_has!("avx2", "avx512f", "avx512dq", "avx512vl")
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_os = "none"), feature = "avx512"))]
+#[inline(always)]
+fn has_vpclmul512() -> bool {
+    x86_has!("avx512f", "vpclmulqdq")
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -567,10 +629,47 @@ fn has_neon() -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Four short Case-10 codes fit in one word. Check all tags with a
+// single mask, then gather their suffixes by lane-variable shifts.
+#[cfg(all(feature = "alloc", target_arch = "x86_64", not(target_os = "none")))]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn short_suffixes(word: u64, delta: u8) -> Option<core::arch::x86_64::__m256i> {
+    use core::arch::x86_64::*;
+    const fn row(bits: u32) -> (u64, [i64; 4], i64) {
+        let tag = 1u64 << 63;
+        (
+            tag | (tag >> bits) | (tag >> (2 * bits)) | (tag >> (3 * bits)),
+            [
+                (64 - bits) as i64,
+                (64 - 2 * bits) as i64,
+                (64 - 3 * bits) as i64,
+                (64 - 4 * bits) as i64,
+            ],
+            (1 << (bits - 2)) - 1,
+        )
+    }
+    const ROWS: [(u64, [i64; 4], i64); 3] = [row(6), row(9), row(12)];
+    let (tag, shifts, mask) = ROWS.get(delta.wrapping_sub(1) as usize)?;
+    if word & (tag | (tag >> 1)) != *tag {
+        return None;
+    }
+    // SAFETY: shifts contains exactly four i64 lanes.
+    let amount = unsafe { _mm256_loadu_si256(shifts.as_ptr().cast()) };
+    let fields = _mm256_srlv_epi64(_mm256_set1_epi64x(word as i64), amount);
+    let magnitudes = _mm256_and_si256(fields, _mm256_set1_epi64x(*mask));
+    let invalid = _mm256_cmpgt_epi64(
+        magnitudes,
+        _mm256_set1_epi64x(POW10_I64[delta as usize] - 1),
+    );
+    // Fall back to the single-value path to report the first invalid suffix.
+    (_mm256_movemask_pd(_mm256_castsi256_pd(invalid)) == 0).then_some(magnitudes)
+}
+
 // Whole-block hoisted AVX2+FMA decode & encode (x86_64, zero vdivpd/vdivsd!)
 // ---------------------------------------------------------------------------
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "none")))]
 #[inline]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn div_pow10_sd_fma(v: f64, r_hi: f64, r_lo: f64) -> f64 {
@@ -581,7 +680,7 @@ unsafe fn div_pow10_sd_fma(v: f64, r_hi: f64, r_lo: f64) -> f64 {
     _mm_cvtsd_f64(_mm_fmadd_sd(vv, vh, _mm_mul_sd(vv, vl)))
 }
 
-#[cfg(all(feature = "alloc", target_arch = "x86_64"))]
+#[cfg(all(feature = "alloc", target_arch = "x86_64", not(target_os = "none")))]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn decode_f64_block_avx2_fma(
     first_bits: u64,
@@ -633,6 +732,12 @@ unsafe fn decode_f64_block_avx2_fma(
 
         // Case 0: exact bit repeat — burst-fill consecutive 0 bits with zero arithmetic!
         if (peek as i64) >= 0 {
+            if ((peek << 1) as i64) < 0 {
+                inp.consume_buffered(1);
+                dst[idx] = dst[idx - 1];
+                idx += 1;
+                continue;
+            }
             let avail = (inp.acc_bits() as usize).min(inp.bits_remaining() as usize);
             let zeros = (peek.leading_zeros() as usize).min(n - idx).min(avail);
             if zeros == 0 {
@@ -671,28 +776,9 @@ unsafe fn decode_f64_block_avx2_fma(
                     // Single-peek 4-wide fast path (delta in 1..=3: 24..=48 bits in one u64 peek!).
                     peek = inp.peek_u64(c10_total_x4);
                     if inp.acc_bits() >= c10_total_x4 {
-                        let w1 = peek << c10_total_bits;
-                        let w2 = w1 << c10_total_bits;
-                        let w3 = w2 << c10_total_bits;
-                        let tag_diff = ((w1 ^ 0x8000_0000_0000_0000)
-                            | (w2 ^ 0x8000_0000_0000_0000)
-                            | (w3 ^ 0x8000_0000_0000_0000))
-                            >> 62;
-                        if tag_diff == 0 {
-                            let sh = 64 - c10_width;
-                            let m0 = (peek << 2) >> sh;
-                            let m1 = (w1 << 2) >> sh;
-                            let m2 = (w2 << 2) >> sh;
-                            let m3 = (w3 << 2) >> sh;
-                            if m0.max(m1).max(m2).max(m3) >= c10_limit {
-                                return Err(cold_corrupted_or_eof_after(
-                                    inp,
-                                    c10_total_x4,
-                                    "DeXOR suffix exceeds 10^delta",
-                                ));
-                            }
+                        // SAFETY: AVX2 enabled, unsigned short suffixes have delta 1..=3.
+                        if let Some(mv) = unsafe { short_suffixes(peek, prev_delta) } {
                             inp.consume_buffered(c10_total_x4);
-                            let mv = _mm256_set_epi64x(m3 as i64, m2 as i64, m1 as i64, m0 as i64);
                             let biased = if prev_alpha_sign < 0 {
                                 _mm256_sub_epi64(c10_alpha_biased_v, mv)
                             } else {
@@ -834,9 +920,7 @@ unsafe fn decode_f64_block_avx2_fma(
 
         // Cold transition cases (110 / 1110 / 1111): materialize prev_bits lazily from dst[idx - 1].
         let prev_bits = dst[idx - 1].to_bits();
-        let ones = (!peek).leading_zeros();
-
-        if ones == 2 {
+        if peek & (1 << 61) == 0 {
             if inp.acc_bits() < 7 {
                 return Err(cold_eof());
             }
@@ -913,7 +997,7 @@ unsafe fn decode_f64_block_avx2_fma(
             };
             dst[idx] = val;
             idx += 1;
-        } else if ones == 3 {
+        } else if peek & (1 << 60) == 0 {
             if inp.acc_bits() < 13 {
                 return Err(cold_eof());
             }
@@ -1046,7 +1130,7 @@ unsafe fn decode_f64_block_avx2_fma(
     inp.check_eof()
 }
 
-#[cfg(all(feature = "alloc", target_arch = "x86_64"))]
+#[cfg(all(feature = "alloc", target_arch = "x86_64", not(target_os = "none")))]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn encode_f64_block_avx2_fma(
     state: &mut DeXorValueStateF64,
@@ -1155,7 +1239,7 @@ unsafe fn encode_f64_block_avx2_fma(
 // Whole-block hoisted AVX2 decode & encode (x86_64, fallback when FMA absent)
 // ---------------------------------------------------------------------------
 
-#[cfg(all(feature = "alloc", target_arch = "x86_64"))]
+#[cfg(all(feature = "alloc", target_arch = "x86_64", not(target_os = "none")))]
 #[target_feature(enable = "avx2")]
 unsafe fn decode_f64_block_avx2(
     first_bits: u64,
@@ -1203,6 +1287,12 @@ unsafe fn decode_f64_block_avx2(
 
         // Case 0: exact bit repeat — burst-fill consecutive 0 bits with zero divisions!
         if (peek as i64) >= 0 {
+            if ((peek << 1) as i64) < 0 {
+                inp.consume_buffered(1);
+                dst[idx] = dst[idx - 1];
+                idx += 1;
+                continue;
+            }
             let avail = (inp.acc_bits() as usize).min(inp.bits_remaining() as usize);
             let zeros = (peek.leading_zeros() as usize).min(n - idx).min(avail);
             if zeros == 0 {
@@ -1240,28 +1330,9 @@ unsafe fn decode_f64_block_avx2(
                 if c10_total_x4 <= 56 {
                     peek = inp.peek_u64(c10_total_x4);
                     if inp.acc_bits() >= c10_total_x4 {
-                        let w1 = peek << c10_total_bits;
-                        let w2 = w1 << c10_total_bits;
-                        let w3 = w2 << c10_total_bits;
-                        let tag_diff = ((w1 ^ 0x8000_0000_0000_0000)
-                            | (w2 ^ 0x8000_0000_0000_0000)
-                            | (w3 ^ 0x8000_0000_0000_0000))
-                            >> 62;
-                        if tag_diff == 0 {
-                            let sh = 64 - c10_width;
-                            let m0 = (peek << 2) >> sh;
-                            let m1 = (w1 << 2) >> sh;
-                            let m2 = (w2 << 2) >> sh;
-                            let m3 = (w3 << 2) >> sh;
-                            if m0.max(m1).max(m2).max(m3) >= c10_limit {
-                                return Err(cold_corrupted_or_eof_after(
-                                    inp,
-                                    c10_total_x4,
-                                    "DeXOR suffix exceeds 10^delta",
-                                ));
-                            }
+                        // SAFETY: AVX2 enabled, unsigned short suffixes have delta 1..=3.
+                        if let Some(mv) = unsafe { short_suffixes(peek, prev_delta) } {
                             inp.consume_buffered(c10_total_x4);
-                            let mv = _mm256_set_epi64x(m3 as i64, m2 as i64, m1 as i64, m0 as i64);
                             let biased = if prev_alpha_sign < 0 {
                                 _mm256_sub_epi64(c10_alpha_biased_v, mv)
                             } else {
@@ -1400,9 +1471,7 @@ unsafe fn decode_f64_block_avx2(
 
         // Cold transition cases (110 / 1110 / 1111): materialize prev_bits lazily.
         let prev_bits = dst[idx - 1].to_bits();
-        let ones = (!peek).leading_zeros();
-
-        if ones == 2 {
+        if peek & (1 << 61) == 0 {
             if inp.acc_bits() < 7 {
                 return Err(cold_eof());
             }
@@ -1478,7 +1547,7 @@ unsafe fn decode_f64_block_avx2(
             };
             dst[idx] = val;
             idx += 1;
-        } else if ones == 3 {
+        } else if peek & (1 << 60) == 0 {
             if inp.acc_bits() < 13 {
                 return Err(cold_eof());
             }
@@ -1605,7 +1674,7 @@ unsafe fn decode_f64_block_avx2(
     inp.check_eof()
 }
 
-#[cfg(all(feature = "alloc", target_arch = "x86_64"))]
+#[cfg(all(feature = "alloc", target_arch = "x86_64", not(target_os = "none")))]
 #[target_feature(enable = "avx2")]
 unsafe fn encode_f64_block_avx2(
     state: &mut DeXorValueStateF64,
@@ -1708,9 +1777,98 @@ unsafe fn encode_f64_block_avx2(
 // x86_64 SSE4.2 (+ PCLMULQDQ 3-way) / AVX2(+FMA) / AVX-512 standalone kernels
 // ---------------------------------------------------------------------------
 
+/// Fold four interleaved 64-byte vectors. Each of their four independent
+/// 128-bit lanes advances by 256 bytes per iteration. A reflected multiplier
+/// for N bytes is the CRC state of 1 advanced through N zero bytes. The high
+/// half of each lane starts eight bytes later, so advances by N - 8.
+#[cfg(all(target_arch = "x86_64", not(target_os = "none"), feature = "avx512"))]
+#[allow(clippy::incompatible_msrv)]
+#[target_feature(enable = "avx512f,vpclmulqdq,sse4.2")]
+unsafe fn crc32c_vpclmul(state: u32, data: &[u8]) -> u32 {
+    use core::arch::x86_64::*;
+    #[inline]
+    #[target_feature(enable = "avx512f,vpclmulqdq")]
+    unsafe fn fold(x: __m512i, k: __m512i) -> __m512i {
+        _mm512_xor_si512(
+            _mm512_clmulepi64_epi128::<0>(x, k),
+            _mm512_clmulepi64_epi128::<0x11>(x, k),
+        )
+    }
+    const fn factor(n: usize) -> i64 {
+        let mut v = 1u32;
+        let mut i = 0;
+        while i < n * 8 {
+            v = (v >> 1) ^ ((v & 1) * 0x82f6_3b78);
+            i += 1;
+        }
+        v as i64
+    }
+    let stride = |lo, hi| _mm512_set_epi64(hi, lo, hi, lo, hi, lo, hi, lo);
+    const K256: (i64, i64) = (factor(256), factor(248));
+    const K128: (i64, i64) = (factor(128), factor(120));
+    const K64: (i64, i64) = (factor(64), factor(56));
+    const K48: (i64, i64) = (factor(48), factor(40));
+    const K32: (i64, i64) = (factor(32), factor(24));
+    const K16: (i64, i64) = (factor(16), factor(8));
+    let stride256 = stride(K256.0, K256.1);
+    let stride128 = stride(K128.0, K128.1);
+    let stride64 = stride(K64.0, K64.1);
+    let collapse = _mm512_set_epi64(K16.1, K16.0, K32.1, K32.0, K48.1, K48.0, K64.1, K64.0);
+
+    // Keep at least 16 bytes to absorb the final lane reduction.
+    assert!(data.len() >= 272);
+    let mut groups = data[..data.len() - 16].chunks_exact(256);
+    let mut lanes = [_mm512_setzero_si512(); 4];
+    for (acc, bytes) in lanes
+        .iter_mut()
+        .zip(groups.next().unwrap().chunks_exact(64))
+    {
+        // SAFETY: the first complete group has four 64-byte chunks.
+        *acc = unsafe { _mm512_loadu_si512(bytes.as_ptr().cast()) };
+    }
+    let seed = _mm512_set_epi64(0, 0, 0, 0, 0, 0, 0, i64::from(state));
+    lanes[0] = _mm512_xor_si512(lanes[0], seed);
+    for group in &mut groups {
+        for (acc, bytes) in lanes.iter_mut().zip(group.chunks_exact(64)) {
+            // SAFETY: exactly 64 readable bytes, features inherited from caller.
+            unsafe {
+                *acc = _mm512_xor_si512(
+                    fold(*acc, stride256),
+                    _mm512_loadu_si512(bytes.as_ptr().cast()),
+                );
+            }
+        }
+    }
+    // SAFETY: the enclosing function enables both instructions used by fold.
+    let reduced = unsafe {
+        let a = _mm512_xor_si512(fold(lanes[0], stride128), lanes[2]);
+        let b = _mm512_xor_si512(fold(lanes[1], stride128), lanes[3]);
+        fold(_mm512_xor_si512(fold(a, stride64), b), collapse)
+    };
+    let mut words = [0u64; 8];
+    // SAFETY: words is 64 writable bytes.
+    unsafe {
+        _mm512_storeu_si512(words.as_mut_ptr().cast(), reduced);
+    }
+    let tail = &data[data.len() - 16 - groups.remainder().len()..];
+    let lo = u64::from_le_bytes(tail[..8].try_into().unwrap())
+        ^ words[0]
+        ^ words[2]
+        ^ words[4]
+        ^ words[6];
+    let hi = u64::from_le_bytes(tail[8..16].try_into().unwrap())
+        ^ words[1]
+        ^ words[3]
+        ^ words[5]
+        ^ words[7];
+    let crc = _mm_crc32_u64(_mm_crc32_u64(0, lo), hi);
+    // SAFETY: SSE4.2 is enabled on this function.
+    unsafe { crc32c_x86_sse42(crc as u32, &tail[16..]) }
+}
+
 /// Shifts a 32-bit reflected CRC-32C state forward by `N` zero bytes using `pclmulqdq` +
 /// `_mm_crc32_u64`, where `k = x^(8*N - 33) mod P_castagnoli(x)` in reflected bit order.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "none")))]
 #[inline]
 #[target_feature(enable = "sse4.2,pclmulqdq")]
 unsafe fn crc32c_shift_pclmul(crc: u64, k: u64) -> u64 {
@@ -1731,7 +1889,7 @@ unsafe fn crc32c_shift_pclmul(crc: u64, k: u64) -> u64 {
 /// of `crc32q` (~24–30 GB/s per core), then recombines the 3 lanes via exact Castagnoli
 /// `pclmulqdq` shift constants (`K_1024`/`K_2048` for 3 KiB chunks and `K_128`/`K_256` for
 /// 384 B chunks).
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "none")))]
 #[target_feature(enable = "sse4.2,pclmulqdq")]
 unsafe fn crc32c_x86_sse42_pclmul(state: u32, mut data: &[u8]) -> u32 {
     use core::arch::x86_64::{_mm_crc32_u64, _mm_crc32_u8};
@@ -1820,7 +1978,7 @@ unsafe fn crc32c_x86_sse42_pclmul(state: u32, mut data: &[u8]) -> u32 {
     unsafe { crc32c_x86_sse42(crc as u32, data) }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "none")))]
 #[target_feature(enable = "sse4.2")]
 unsafe fn crc32c_x86_sse42(state: u32, data: &[u8]) -> u32 {
     use core::arch::x86_64::{_mm_crc32_u32, _mm_crc32_u64, _mm_crc32_u8};
@@ -1855,7 +2013,7 @@ unsafe fn crc32c_x86_sse42(state: u32, data: &[u8]) -> u32 {
     crc32
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "none")))]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn convert_i64_scaled_f64_avx2_fma(ints: &[i64], q: i8, dst: &mut [f64]) {
     use core::arch::x86_64::{
@@ -1903,7 +2061,7 @@ unsafe fn convert_i64_scaled_f64_avx2_fma(ints: &[i64], q: i8, dst: &mut [f64]) 
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "none")))]
 #[target_feature(enable = "avx2")]
 unsafe fn convert_i64_scaled_f64_avx2(ints: &[i64], q: i8, dst: &mut [f64]) {
     use core::arch::x86_64::{
@@ -1939,7 +2097,7 @@ unsafe fn convert_i64_scaled_f64_avx2(ints: &[i64], q: i8, dst: &mut [f64]) {
     }
 }
 
-#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[cfg(all(target_arch = "x86_64", not(target_os = "none"), feature = "avx512"))]
 #[allow(clippy::incompatible_msrv)]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
 unsafe fn convert_i64_scaled_f64_avx512(ints: &[i64], q: i8, dst: &mut [f64]) {
@@ -1978,7 +2136,7 @@ unsafe fn convert_i64_scaled_f64_avx512(ints: &[i64], q: i8, dst: &mut [f64]) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "none")))]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn batch_exact_int_at_q_f64_avx2_fma(vals: &[f64; 8], q: i8, out_ints: &mut [i64; 8]) -> u8 {
     use core::arch::x86_64::{
@@ -2031,7 +2189,7 @@ unsafe fn batch_exact_int_at_q_f64_avx2_fma(vals: &[f64; 8], q: i8, out_ints: &m
     mask
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "none")))]
 #[target_feature(enable = "avx2")]
 unsafe fn batch_exact_int_at_q_f64_avx2(vals: &[f64; 8], q: i8, out_ints: &mut [i64; 8]) -> u8 {
     use core::arch::x86_64::{
@@ -2081,7 +2239,7 @@ unsafe fn batch_exact_int_at_q_f64_avx2(vals: &[f64; 8], q: i8, out_ints: &mut [
     mask
 }
 
-#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[cfg(all(target_arch = "x86_64", not(target_os = "none"), feature = "avx512"))]
 #[allow(clippy::incompatible_msrv)]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
 unsafe fn batch_exact_int_at_q_f64_avx512(vals: &[f64; 8], q: i8, out_ints: &mut [i64; 8]) -> u8 {
@@ -2135,7 +2293,7 @@ unsafe fn batch_exact_int_at_q_f64_avx512(vals: &[f64; 8], q: i8, out_ints: &mut
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "none")))]
 #[target_feature(enable = "avx2")]
 unsafe fn minmax_f64_avx2(slice: &[f64]) -> (f64, f64) {
     use core::arch::x86_64::{
@@ -2205,7 +2363,7 @@ unsafe fn minmax_f64_avx2(slice: &[f64]) -> (f64, f64) {
     (vmin, vmax)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "none")))]
 #[target_feature(enable = "avx2")]
 unsafe fn fill_arithmetic_i64_avx2(dst: &mut [i64], prev_ts: i64, delta: i64) -> i64 {
     use core::arch::x86_64::{
@@ -2242,7 +2400,7 @@ unsafe fn fill_arithmetic_i64_avx2(dst: &mut [i64], prev_ts: i64, delta: i64) ->
     last
 }
 
-#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[cfg(all(target_arch = "x86_64", not(target_os = "none"), feature = "avx512"))]
 #[allow(clippy::incompatible_msrv)]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
 unsafe fn fill_arithmetic_i64_avx512(dst: &mut [i64], prev_ts: i64, delta: i64) -> i64 {
@@ -2459,4 +2617,57 @@ unsafe fn fill_arithmetic_i64_wasm(dst: &mut [i64], prev_ts: i64, delta: i64) ->
         *slot = last;
     }
     last
+}
+
+/// Check every adjacent timestamp, including the vector tail. The XOR/OR
+/// reduction lets LLVM use packed 64-bit adds even on SSE2 and wasm simd128.
+#[cfg(feature = "alloc")]
+#[inline(always)]
+fn constant_delta_inner(ts: &[i64], delta: i64) -> bool {
+    let mut mismatch = 0;
+    for (&a, &b) in ts.iter().zip(&ts[1..]) {
+        mismatch |= a.wrapping_add(delta) ^ b;
+    }
+    mismatch == 0
+}
+
+#[cfg(feature = "alloc")]
+pub(crate) fn constant_delta(ts: &[i64], delta: i64) -> bool {
+    assert!(ts.len() >= 2);
+    #[cfg(all(target_arch = "x86_64", not(target_os = "none")))]
+    {
+        #[target_feature(enable = "avx2")]
+        unsafe fn avx2(ts: &[i64], delta: i64) -> bool {
+            constant_delta_inner(ts, delta)
+        }
+        if has_avx2() {
+            // SAFETY: AVX2 checked above, all loads are slice bounded.
+            return unsafe { avx2(ts, delta) };
+        }
+        #[target_feature(enable = "sse4.1")]
+        unsafe fn sse41(ts: &[i64], delta: i64) -> bool {
+            use core::arch::x86_64::*;
+            let step = _mm_set1_epi64x(delta);
+            let mut diff = _mm_setzero_si128();
+            let mut pairs = ts[1..].chunks_exact(2);
+            for (prev, next) in ts.chunks_exact(2).zip(&mut pairs) {
+                // SAFETY: both slices have two complete i64 lanes.
+                let (a, b) = unsafe {
+                    (
+                        _mm_loadu_si128(prev.as_ptr().cast()),
+                        _mm_loadu_si128(next.as_ptr().cast()),
+                    )
+                };
+                diff = _mm_or_si128(diff, _mm_xor_si128(_mm_add_epi64(a, step), b));
+            }
+            _mm_testz_si128(diff, diff) != 0
+                && (pairs.remainder().is_empty()
+                    || ts[ts.len() - 2].wrapping_add(delta) == ts[ts.len() - 1])
+        }
+        if x86_has!("sse2", "sse4.1") {
+            // SAFETY: SSE2 and SSE4.1 checked, at least two timestamps.
+            return unsafe { sse41(ts, delta) };
+        }
+    }
+    constant_delta_inner(ts, delta)
 }

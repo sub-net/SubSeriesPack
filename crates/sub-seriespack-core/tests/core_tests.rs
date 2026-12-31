@@ -651,6 +651,48 @@ fn seekable_range_equivalence_and_minmax_bins() {
 }
 
 #[test]
+fn irregular_boundary_rows_keep_order_and_per_channel_alignment() {
+    // All block endpoints suggest a constant cadence. Interior swaps
+    // straddle the query edges but leave block ranges monotonic.
+    let mut ts: Vec<_> = (0..257i64).collect();
+    ts.swap(5, 40);
+    ts.swap(209, 251);
+    let a: Vec<_> = (0..ts.len()).map(|i| i as f64).collect();
+    let b: Vec<_> = a.iter().map(|&v| -v).collect();
+    let bytes = pack_f64(&ts, &[&a, &b], 64).unwrap();
+    let archive = SspArchive::open(&bytes).unwrap();
+    assert!(archive.is_monotonic());
+    assert_eq!(archive.decode_all_f64().unwrap().timestamps, ts);
+    let range = archive.decode_range_f64(20, 224).unwrap();
+    let single = archive.decode_range_channel_f64(20, 224, 1).unwrap();
+    let rows: Vec<_> = ts
+        .iter()
+        .enumerate()
+        .filter(|&(_, t)| (20..=224).contains(t))
+        .collect();
+    assert_eq!(range.timestamps.len(), rows.len());
+    assert_eq!(single.0, range.timestamps);
+    assert_eq!(single.1, range.channels[1]);
+    for (j, (i, &t)) in rows.into_iter().enumerate() {
+        assert_eq!(
+            (
+                range.timestamps[j],
+                range.channels[0][j],
+                range.channels[1][j]
+            ),
+            (t, a[i], b[i])
+        );
+    }
+    let bins = archive
+        .decode_minmax_bins(i64::MIN, i64::MAX, 0, 3)
+        .unwrap();
+    assert_eq!(
+        bins.iter().map(|b| b.sample_count).collect::<Vec<_>>(),
+        [64, 128, 65]
+    );
+}
+
+#[test]
 fn empty_archive_roundtrip() {
     let packed = pack_f64(&[], &[&[]], DEFAULT_BLOCK_SAMPLES).unwrap();
     assert_eq!(packed.len(), SSP1_HEADER_LEN);
@@ -1848,6 +1890,35 @@ fn single_peek_dexor_positive_negative_and_truncated_eof() {
                 Err(SeriesError::UnexpectedEof),
                 "archive trunc_bits={trunc_bits}"
             );
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "simd")]
+fn simd_parity_reuse_runs_with_unaligned_transitions() {
+    // Change scales and signs across runs of short and multi-word suffixes.
+    // Repeats split runs at every lane position, including the final word.
+    let mut values = Vec::new();
+    for width in 1..=12 {
+        let scale = 10i64.pow(width);
+        for i in 0..31 {
+            let suffix = (i * 7919 * (scale / 10 + 1)) % scale;
+            let v = (scale * 3 + suffix) as f64 / scale as f64;
+            values.push(if width % 2 == 0 { v } else { -v });
+            if i % 7 == 0 {
+                values.push(*values.last().unwrap());
+            }
+        }
+    }
+    let ts: Vec<_> = (0..values.len() as i64).collect();
+    for block in [64, 73, 128, 1024] {
+        let bytes = pack_f64(&ts, &[&values], block).unwrap();
+        let archive = SspArchive::open(&bytes).unwrap();
+        let decoded = archive.decode_all_f64().unwrap();
+        assert_eq!(decoded.timestamps, ts);
+        for (i, (v, got)) in values.iter().zip(&decoded.channels[0]).enumerate() {
+            assert_eq!(v.to_bits(), got.to_bits(), "block={block}, sample={i}");
         }
     }
 }

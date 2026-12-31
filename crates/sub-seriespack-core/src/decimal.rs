@@ -115,7 +115,7 @@ pub const F64_MAX_EXACT_INT: i64 = 1i64 << 53;
 pub const F32_MAX_EXACT_INT: i64 = 1i64 << 24;
 
 /// Upper bound (`2^52`) beyond which `round_to_i64_f64` stops searching smaller `q`.
-const MAX_SCALED_INT_F64: f64 = 4_503_599_627_370_496.0;
+pub(crate) const MAX_SCALED_INT_F64: f64 = 4_503_599_627_370_496.0;
 
 /// Tolerance for near-integer detection during tail coordinate search (`arxiv:2601.00695`).
 pub const INT_TOL_F64: f64 = 1e-6;
@@ -201,15 +201,23 @@ pub(crate) fn div_pow10_u64(x: u64, exp: usize) -> u64 {
     ((((y as u128) * (magic as u128)) >> 64) as u64) >> shift
 }
 
-/// Rounds a finite `f64` with `|x| < 2^52` to the nearest `i64` (half away from zero).
+#[cfg(feature = "simd")]
+use crate::simd::scaled_integers;
+
+#[cfg(not(feature = "simd"))]
 #[inline(always)]
-pub fn round_to_i64_f64(x: f64) -> Option<i64> {
+fn scaled_integers(x: f64) -> Option<(i64, i64)> {
     if abs_f64(x) < MAX_SCALED_INT_F64 {
-        let half = if x >= 0.0 { 0.5 } else { -0.5 };
-        Some((x + half) as i64)
+        Some(((x + 0.5_f64.copysign(x)) as i64, x as i64))
     } else {
         None
     }
+}
+
+/// Rounds a finite `f64` with `|x| < 2^52` to the nearest `i64` (half away from zero).
+#[inline(always)]
+pub fn round_to_i64_f64(x: f64) -> Option<i64> {
+    scaled_integers(x).map(|(nearest, _)| nearest)
 }
 
 /// Scales `x` by `10^exp10` for `exp10 in -22..=22` using exact `f64` powers of 10.
@@ -272,17 +280,12 @@ pub fn decimal_to_f32(v_int: i64, q: i8) -> f32 {
 /// not shift decimal prefix boundaries.
 #[inline(always)]
 fn trunc_near_i64(scaled: f64) -> Option<i64> {
-    if abs_f64(scaled) < MAX_SCALED_INT_F64 {
-        let half = if scaled >= 0.0 { 0.5 } else { -0.5 };
-        let nearest = (scaled + half) as i64;
-        if abs_f64(scaled - (nearest as f64)) < TRUNC_NEAR_EPS {
-            Some(nearest)
-        } else {
-            Some(scaled as i64)
-        }
+    let (nearest, truncated) = scaled_integers(scaled)?;
+    Some(if abs_f64(scaled - nearest as f64) < TRUNC_NEAR_EPS {
+        nearest
     } else {
-        None
-    }
+        truncated
+    })
 }
 
 /// Extracts the 3-way sign (`-1`, `0`, `+1`) of an `i64` prefix.

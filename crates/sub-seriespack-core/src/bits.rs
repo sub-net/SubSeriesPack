@@ -46,6 +46,15 @@ pub trait BitReader {
     fn bits_remaining(&self) -> u64;
 }
 
+/// Left-align the low 0..=63 bits after emitting a complete word.
+/// Splitting off one shift also clears an exactly aligned accumulator
+/// without branching or shifting a u64 by 64.
+#[inline(always)]
+pub(crate) fn spill_bits(value: u64, spill: u8) -> u64 {
+    debug_assert!(spill < 64);
+    (value << 1) << (63 - spill)
+}
+
 #[cold]
 #[inline(never)]
 fn err_bit_count() -> SeriesError {
@@ -131,11 +140,7 @@ impl BitWriter for SliceBitWriter<'_> {
         if count > 64 {
             return Err(err_bit_count());
         }
-        let masked = if count == 64 {
-            value
-        } else {
-            value & ((1u64 << count) - 1)
-        };
+        let masked = value & (u64::MAX >> (64 - count));
         let total = self.acc_bits + count;
         if total < 64 {
             self.acc |= masked << (64 - total);
@@ -144,13 +149,8 @@ impl BitWriter for SliceBitWriter<'_> {
             let spill = total - 64;
             let word = self.acc | (masked >> spill);
             self.emit_u64_be(word)?;
-            if spill == 0 {
-                self.acc = 0;
-                self.acc_bits = 0;
-            } else {
-                self.acc = masked << (64 - spill);
-                self.acc_bits = spill;
-            }
+            self.acc = spill_bits(masked, spill);
+            self.acc_bits = spill;
         }
         Ok(())
     }
@@ -276,6 +276,40 @@ impl<'a> SliceBitReader<'a> {
             self.refill();
         }
         self.acc
+    }
+
+    /// Try four independent fixed-width `10` reuse codes. All
+    /// offsets are known before the first load, so the four reads do not
+    /// serialize through the bit accumulator. On a miss nothing is consumed.
+    #[cfg(feature = "alloc")]
+    #[inline(always)]
+    pub(crate) fn read_reuse_four(&mut self, width: u8) -> Option<[u64; 4]> {
+        // A 64-bit load at any byte offset has at least 57 usable bits.
+        if !(3..=57).contains(&width) || self.bits_remaining() < 4 * u64::from(width) {
+            return None;
+        }
+        let bit = (self.bits_read & 7) as usize;
+        let step = usize::from(width);
+        let start = (self.bits_read >> 3) as usize;
+        let bytes = self.buf.get(start..start + ((bit + 3 * step) >> 3) + 8)?;
+        let load = |offset: usize| {
+            let b = offset >> 3;
+            u64::from_be_bytes(bytes[b..b + 8].try_into().unwrap()) << (offset & 7)
+        };
+        let codes = [
+            load(bit),
+            load(bit + step),
+            load(bit + 2 * step),
+            load(bit + 3 * step),
+        ];
+        let tags = codes.iter().fold(0, |diff, &c| diff | (c ^ (1 << 63)));
+        if tags >> 62 != 0 {
+            return None;
+        }
+        self.bits_read += 4 * u64::from(width);
+        self.acc_bits = 0;
+        self.acc = 0;
+        Some(codes.map(|v| (v << 2) >> (66 - width)))
     }
 
     /// Returns the total valid bit length configured for this reader.
@@ -494,13 +528,8 @@ impl VecBitWriter {
             let spill = total - 64;
             let word = self.acc | (value >> spill);
             self.buf.extend_from_slice(&word.to_be_bytes());
-            if spill == 0 {
-                self.acc = 0;
-                self.acc_bits = 0;
-            } else {
-                self.acc = value << (64 - spill);
-                self.acc_bits = spill;
-            }
+            self.acc = spill_bits(value, spill);
+            self.acc_bits = spill;
         }
     }
 }
@@ -515,11 +544,7 @@ impl BitWriter for VecBitWriter {
         if count > 64 {
             return Err(err_bit_count());
         }
-        let masked = if count == 64 {
-            value
-        } else {
-            value & ((1u64 << count) - 1)
-        };
+        let masked = value & (u64::MAX >> (64 - count));
         self.write_bits_masked(masked, count);
         Ok(())
     }

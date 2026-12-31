@@ -142,19 +142,34 @@ impl DeXorValueStateF64 {
         self.init_first(first_bits);
     }
 
-    #[cfg(all(feature = "alloc", feature = "simd", target_arch = "x86_64"))]
+    #[cfg(all(
+        feature = "alloc",
+        feature = "simd",
+        target_arch = "x86_64",
+        not(target_os = "none")
+    ))]
     #[inline(always)]
     pub(crate) const fn prev_bits(&self) -> u64 {
         self.prev_bits
     }
 
-    #[cfg(all(feature = "alloc", feature = "simd", target_arch = "x86_64"))]
+    #[cfg(all(
+        feature = "alloc",
+        feature = "simd",
+        target_arch = "x86_64",
+        not(target_os = "none")
+    ))]
     #[inline(always)]
     pub(crate) const fn prev_q(&self) -> i8 {
         self.prev_q
     }
 
-    #[cfg(all(feature = "alloc", feature = "simd", target_arch = "x86_64"))]
+    #[cfg(all(
+        feature = "alloc",
+        feature = "simd",
+        target_arch = "x86_64",
+        not(target_os = "none")
+    ))]
     #[inline(always)]
     pub(crate) const fn ex_run(&self) -> u8 {
         self.ex_run
@@ -182,7 +197,12 @@ impl DeXorValueStateF64 {
     }
 
     /// Fast encoder path when caller already proved `exact_int_at_q_f64(val, v_bits, self.prev_q) == Some(v_int)`.
-    #[cfg(all(feature = "alloc", feature = "simd", target_arch = "x86_64"))]
+    #[cfg(all(
+        feature = "alloc",
+        feature = "simd",
+        target_arch = "x86_64",
+        not(target_os = "none")
+    ))]
     #[inline(always)]
     pub(crate) fn encode_next_precomputed(
         &mut self,
@@ -445,8 +465,13 @@ impl DeXorValueStateF64 {
             let sign = (v_bits >> 63) & 1;
             let frac = v_bits & 0x000F_FFFF_FFFF_FFFF;
             let prefix = (0b1111u64 << (el + 1)) | (code << 1) | sign;
-            out.write_bits(prefix, el + 5)?;
-            out.write_bits(frac, 52)?;
+            if el <= 7 {
+                // Pack the common exponent widths in one accumulator update.
+                out.write_bits((prefix << 52) | frac, el + 57)?;
+            } else {
+                out.write_bits(prefix, el + 5)?;
+                out.write_bits(frac, 52)?;
+            }
             if el > 1 && es.abs() < (1i32 << (el - 2)) {
                 self.ex_streak += 1;
                 if self.ex_streak > EX_RHO {
@@ -1743,7 +1768,12 @@ impl Default for DeXorValueStateF32 {
 }
 
 /// Infallible hot-path variant of [`write_header_and_suffix`] targeting [`VecBitWriter`].
-#[cfg(all(feature = "alloc", feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "alloc",
+    feature = "simd",
+    target_arch = "x86_64",
+    not(target_os = "none")
+))]
 #[inline(always)]
 fn write_header_and_suffix_vec(
     header: u64,
@@ -1887,9 +1917,11 @@ pub fn encode_binary_xor_f64_block<W: BitWriter>(
         let trail = xor.trailing_zeros() as u8;
         let meaningful_len = 64 - lead - trail;
 
-        if prev_lead != 255 && lead >= prev_lead && trail >= prev_trail {
+        // The two excess zero counts must both be nonnegative and
+        // their sum must fit the 12-bit saving from window reuse.
+        if (lead >= prev_lead) & (trail >= prev_trail) {
             let reuse_len = 64 - prev_lead - prev_trail;
-            if reuse_len <= meaningful_len.saturating_add(12) {
+            if reuse_len <= meaningful_len + 12 {
                 let payload = xor >> prev_trail;
                 if reuse_len <= 62 {
                     out.write_bits((0b10u64 << reuse_len) | payload, 2 + reuse_len)?;
@@ -1936,7 +1968,6 @@ pub fn decode_binary_xor_f64_into_slice(
         return Ok(());
     }
 
-    let mut prev_lead = 255u8;
     let mut prev_trail = 0u8;
     let mut prev_len = 0u8;
 
@@ -1962,13 +1993,31 @@ pub fn decode_binary_xor_f64_into_slice(
 
         if (peek & 0x4000_0000_0000_0000) == 0 {
             // Case 10: reuse previous (lead, trail) window.
-            if prev_lead == 255 {
+            if prev_len == 0 {
                 return Err(SeriesError::CorruptedStream(
                     "Binary-XOR reuse without prior window",
                 ));
             }
+            let start = idx;
+            while n - idx >= 4 {
+                if let Some([a, b, c, d]) = inp.read_reuse_four(2 + prev_len) {
+                    let ab = a ^ b;
+                    let abc = ab ^ c;
+                    let abcd = ab ^ (c ^ d);
+                    for (slot, change) in dst[idx..idx + 4].iter_mut().zip([a, ab, abc, abcd]) {
+                        *slot = f64::from_bits(prev_bits ^ (change << prev_trail));
+                    }
+                    prev_bits ^= abcd << prev_trail;
+                    idx += 4;
+                } else {
+                    break;
+                }
+            }
+            if idx != start {
+                continue;
+            }
             let total = 2u8.wrapping_add(prev_len);
-            let meaningful = if prev_len <= 54 && inp.acc_bits() >= total {
+            let meaningful = if total < 64 && inp.acc_bits() >= total {
                 inp.consume_buffered(total);
                 (peek << 2) >> (64 - prev_len)
             } else {
@@ -1990,14 +2039,13 @@ pub fn decode_binary_xor_f64_into_slice(
             }
             let trail = 64 - lead - meaningful_len;
             let total = 14u8 + meaningful_len;
-            let meaningful = if meaningful_len <= 42 && inp.acc_bits() >= total {
+            let meaningful = if total < 64 && inp.acc_bits() >= total {
                 inp.consume_buffered(total);
                 (peek << 14) >> (64 - meaningful_len)
             } else {
                 inp.consume(14)?;
                 inp.read_bits(meaningful_len)?
             };
-            prev_lead = lead;
             prev_trail = trail;
             prev_len = meaningful_len;
             prev_bits ^= meaningful << trail;

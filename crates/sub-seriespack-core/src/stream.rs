@@ -524,11 +524,7 @@ impl BitWriter for ExternalSliceBitWriter<'_, '_> {
         if count > 64 {
             return Err(SeriesError::CorruptedStream("bit count > 64"));
         }
-        let masked = if count == 64 {
-            value
-        } else {
-            value & ((1u64 << count) - 1)
-        };
+        let masked = value & (u64::MAX >> (64 - count));
         let total = *self.acc_bits + count;
         if total < 64 {
             *self.acc |= masked << (64 - total);
@@ -542,13 +538,8 @@ impl BitWriter for ExternalSliceBitWriter<'_, '_> {
             }
             self.buf[*self.pos..end].copy_from_slice(&word.to_be_bytes());
             *self.pos = end;
-            if spill == 0 {
-                *self.acc = 0;
-                *self.acc_bits = 0;
-            } else {
-                *self.acc = masked << (64 - spill);
-                *self.acc_bits = spill;
-            }
+            *self.acc = crate::bits::spill_bits(masked, spill);
+            *self.acc_bits = spill;
         }
         *self.total_bits = self
             .total_bits

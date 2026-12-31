@@ -525,33 +525,45 @@ pub(crate) fn encode_timestamps_into(
         0
     };
 
-    #[cfg(feature = "simd")]
-    let (t_min, t_max) = crate::simd::minmax_i64(ts);
-    #[cfg(not(feature = "simd"))]
-    let (t_min, t_max) = {
-        let mut lo = t0;
-        let mut hi = t0;
-        for &t in &ts[1..] {
-            if t < lo {
-                lo = t;
-            }
-            if t > hi {
-                hi = t;
-            }
-        }
-        (lo, hi)
-    };
-
     payload.extend_from_slice(&count.to_le_bytes());
     payload.extend_from_slice(&t0.to_le_bytes());
     payload.extend_from_slice(&dt0.to_le_bytes());
 
+    // A constant cadence has exactly one zero bit per delta-of-delta.
+    // Only use endpoint extrema after proving that the progression cannot wrap.
+    if ts.len() >= 3
+        && dt0
+            .checked_mul(i64::from(count - 1))
+            .and_then(|span| t0.checked_add(span))
+            == ts.last().copied()
+    {
+        #[cfg(feature = "simd")]
+        let regular = crate::simd::constant_delta(ts, dt0);
+        #[cfg(not(feature = "simd"))]
+        let regular = ts.windows(2).all(|w| w[1].wrapping_sub(w[0]) == dt0);
+        if regular {
+            let bits = count - 2;
+            payload.extend_from_slice(&bits.to_le_bytes());
+            payload.resize(payload.len() + (bits as usize).div_ceil(8), 0);
+            let last = ts[ts.len() - 1];
+            return Ok((t0.min(last), t0.max(last)));
+        }
+    }
+
+    let mut t_min = t0;
+    let mut t_max = t0;
+    if ts.len() > 1 {
+        t_min = t0.min(ts[1]);
+        t_max = t0.max(ts[1]);
+    }
     bit_scratch.clear();
     if ts.len() > 2 {
         let mut prev_ts = t0.wrapping_add(dt0);
         let mut prev_delta = dt0;
         let mut zero_run = 0u8;
         for &t in &ts[2..] {
+            t_min = t_min.min(t);
+            t_max = t_max.max(t);
             let delta = t.wrapping_sub(prev_ts);
             let dod = delta.wrapping_sub(prev_delta);
             prev_ts = t;
@@ -1008,10 +1020,17 @@ fn decode_block_timestamps_into_slice(
         dst[1] = t0.wrapping_add(dt0);
     }
     if n > 2 {
-        let mut reader = SliceBitReader::with_bit_len(
-            &block_bytes[MIN_BLOCK_PAYLOAD_HEADER..ts_end],
-            ts_bit_len as u64,
-        )?;
+        let bits = &block_bytes[MIN_BLOCK_PAYLOAD_HEADER..ts_end];
+        if ts_bit_len as usize == n - 2 && bits.iter().all(|&b| b == 0) {
+            #[cfg(feature = "simd")]
+            crate::simd::fill_arithmetic_i64(&mut dst[1..], t0, dt0);
+            #[cfg(not(feature = "simd"))]
+            for (i, t) in dst.iter_mut().enumerate().skip(1) {
+                *t = t0.wrapping_add(dt0.wrapping_mul(i as i64));
+            }
+            return Ok((sample_count, ts_end));
+        }
+        let mut reader = SliceBitReader::with_bit_len(bits, ts_bit_len as u64)?;
         decode_dod_slice_fast(&mut reader, dst[1], dt0, &mut dst[2..n])?;
         if reader.bits_remaining() != 0 {
             return Err(SeriesError::CorruptedStream(
@@ -2516,50 +2535,36 @@ impl<'a> SspArchive<'a> {
             }
         }
 
-        let mut tmp_ts = Vec::new();
-        let mut tmp_ch: Vec<Vec<f64>> = Vec::new();
-
         let has_adaptive_xor = self.has_adaptive_xor();
         for idx in selection.iter() {
             let entry = &self.blocks[idx];
             let block_bytes = self.verified_block_slice(idx)?;
-            if entry.t_first_ms >= t_start_ms && entry.t_last_ms <= t_end_ms {
-                decode_block_f64_into(
-                    block_bytes,
-                    self.header.channel_count,
-                    has_adaptive_xor,
-                    self.has_bounded_alert(),
+            let base = out.timestamps.len();
+            if let Err(err) = decode_block_f64_into(
+                block_bytes,
+                self.header.channel_count,
+                has_adaptive_xor,
+                self.has_bounded_alert(),
+                &mut out.timestamps,
+                &mut out.channels,
+            ) {
+                // A failed boundary block must not leave unmatched timestamps.
+                out.timestamps.truncate(base);
+                for ch in &mut out.channels {
+                    ch.truncate(base);
+                }
+                return Err(err);
+            }
+            if entry.t_first_ms < t_start_ms || entry.t_last_ms > t_end_ms {
+                retain_range(
                     &mut out.timestamps,
                     &mut out.channels,
-                )?;
-            } else {
-                if tmp_ch.is_empty() {
-                    tmp_ch = (0..ch_count).map(|_| Vec::new()).collect();
-                } else {
-                    for c in &mut tmp_ch {
-                        c.clear();
-                    }
-                }
-                tmp_ts.clear();
-                decode_block_f64_into(
-                    block_bytes,
-                    self.header.channel_count,
-                    has_adaptive_xor,
-                    self.has_bounded_alert(),
-                    &mut tmp_ts,
-                    &mut tmp_ch,
-                )?;
-                append_filtered_rows(
-                    &tmp_ts,
-                    &tmp_ch,
+                    base,
                     t_start_ms,
                     t_end_ms,
-                    &mut out.timestamps,
-                    &mut out.channels,
                 );
             }
         }
-
         Ok(())
     }
 
@@ -2791,44 +2796,28 @@ impl<'a> SspArchive<'a> {
         let cap = self.safe_sample_cap(est);
         let mut timestamps = Vec::with_capacity(cap);
         let mut values = Vec::with_capacity(cap);
-        let mut tmp_ts = Vec::new();
-        let mut tmp_vals = Vec::new();
-
         let has_adaptive_xor = self.has_adaptive_xor();
         for idx in selection.iter() {
             let entry = &self.blocks[idx];
             let block_bytes = self.verified_block_slice(idx)?;
-            if entry.t_first_ms >= t_start_ms && entry.t_last_ms <= t_end_ms {
-                decode_block_channel_as_f64_into(
-                    block_bytes,
-                    self.header.value_type,
-                    self.header.channel_count,
-                    has_adaptive_xor,
-                    self.has_bounded_alert(),
-                    channel,
+            let base = timestamps.len();
+            decode_block_channel_as_f64_into(
+                block_bytes,
+                self.header.value_type,
+                self.header.channel_count,
+                has_adaptive_xor,
+                self.has_bounded_alert(),
+                channel,
+                &mut timestamps,
+                &mut values,
+            )?;
+            if entry.t_first_ms < t_start_ms || entry.t_last_ms > t_end_ms {
+                retain_range(
                     &mut timestamps,
-                    &mut values,
-                )?;
-            } else {
-                tmp_ts.clear();
-                tmp_vals.clear();
-                decode_block_channel_as_f64_into(
-                    block_bytes,
-                    self.header.value_type,
-                    self.header.channel_count,
-                    has_adaptive_xor,
-                    self.has_bounded_alert(),
-                    channel,
-                    &mut tmp_ts,
-                    &mut tmp_vals,
-                )?;
-                append_filtered_single(
-                    &tmp_ts,
-                    &tmp_vals,
+                    core::slice::from_mut(&mut values),
+                    base,
                     t_start_ms,
                     t_end_ms,
-                    &mut timestamps,
-                    &mut values,
                 );
             }
         }
@@ -2857,6 +2846,55 @@ impl<'a> SspArchive<'a> {
         let selection = self.select_overlapping_blocks(t_start_ms, t_end_ms);
         if selection.is_empty() {
             return Ok(Vec::new());
+        }
+
+        // A contained monotonic range has no boundary blocks. Walk the
+        // directory once, reducing directly into the requested number of bins.
+        if let BlockSelection::Range(range) = &selection {
+            let blocks = &self.blocks[range.clone()];
+            if blocks[0].t_first_ms >= t_start_ms && blocks[blocks.len() - 1].t_last_ms <= t_end_ms
+            {
+                let base = self.header.index_offset as usize + range.start * self.entry_len;
+                let dir = &self.data[base..base + blocks.len() * self.entry_len];
+                let off = 32 + channel * 16;
+                let mut bins =
+                    blocks
+                        .iter()
+                        .zip(dir.chunks_exact(self.entry_len))
+                        .map(|(entry, row)| {
+                            let pair = &row[off..off + 16];
+                            MinMaxBin {
+                                t_start_ms: entry.t_first_ms,
+                                t_end_ms: entry.t_last_ms,
+                                v_min: f64::from_le_bytes(pair[..8].try_into().unwrap()),
+                                v_max: f64::from_le_bytes(pair[8..].try_into().unwrap()),
+                                sample_count: u64::from(entry.sample_count),
+                            }
+                        });
+                let target = max_bins as usize;
+                if blocks.len() <= target {
+                    return Ok(bins.collect());
+                }
+                let mut merged = Vec::with_capacity(target);
+                let width = blocks.len() / target;
+                let extra = blocks.len() % target;
+                let mut carry = 0;
+                for _ in 0..target {
+                    carry += extra;
+                    let len = if carry >= target {
+                        carry -= target;
+                        width + 1
+                    } else {
+                        width
+                    };
+                    let mut acc = bins.next().unwrap();
+                    for _ in 1..len {
+                        acc = merge_bins(acc, bins.next().unwrap());
+                    }
+                    merged.push(acc);
+                }
+                return Ok(merged);
+            }
         }
 
         let mut raw_bins = Vec::with_capacity(selection.len());
@@ -2940,7 +2978,6 @@ impl<'a> SspArchive<'a> {
 
         let total = raw_bins.len() as u64;
         let target_u64 = target as u64;
-        let mut merged = Vec::with_capacity(target);
         for b in 0..target_u64 {
             let start = ((b * total) / target_u64) as usize;
             let end = (((b + 1) * total) / target_u64) as usize;
@@ -2951,9 +2988,10 @@ impl<'a> SspArchive<'a> {
             for item in &raw_bins[(start + 1)..end] {
                 acc = merge_bins(acc, *item);
             }
-            merged.push(acc);
+            raw_bins[b as usize] = acc;
         }
-        Ok(merged)
+        raw_bins.truncate(target);
+        Ok(raw_bins)
     }
 
     #[inline]
@@ -3092,30 +3130,30 @@ fn append_filtered_rows<T: Copy>(
     }
 }
 
-/// Single-channel counterpart of [`append_filtered_rows`].
-#[inline]
-fn append_filtered_single(
-    tmp_ts: &[i64],
-    tmp_vals: &[f64],
-    t_start_ms: i64,
-    t_end_ms: i64,
-    out_ts: &mut Vec<i64>,
-    out_vals: &mut Vec<f64>,
-) {
-    let n = tmp_ts.len();
-    let mut i = 0usize;
-    while i < n {
-        while i < n && (tmp_ts[i] < t_start_ms || tmp_ts[i] > t_end_ms) {
+/// Compact selected spans in the newly decoded suffix. Block ranges can be
+/// ordered even when individual timestamps inside a block are unsorted.
+fn retain_range(ts: &mut Vec<i64>, channels: &mut [Vec<f64>], base: usize, lo: i64, hi: i64) {
+    let mut write = base;
+    let mut i = base;
+    while i < ts.len() {
+        while i < ts.len() && !(lo..=hi).contains(&ts[i]) {
             i += 1;
         }
         let start = i;
-        while i < n && tmp_ts[i] >= t_start_ms && tmp_ts[i] <= t_end_ms {
+        while i < ts.len() && (lo..=hi).contains(&ts[i]) {
             i += 1;
         }
-        if start < i {
-            out_ts.extend_from_slice(&tmp_ts[start..i]);
-            out_vals.extend_from_slice(&tmp_vals[start..i]);
+        if write != start && i > start {
+            ts.copy_within(start..i, write);
+            for ch in &mut *channels {
+                ch.copy_within(start..i, write);
+            }
         }
+        write += i - start;
+    }
+    ts.truncate(write);
+    for ch in channels {
+        ch.truncate(write);
     }
 }
 
