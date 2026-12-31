@@ -719,25 +719,25 @@ dependencies = [
 
 [[package]]
 name = "sub-seriespack-cli"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "sub-seriespack-core",
 ]
 
 [[package]]
 name = "sub-seriespack-core"
-version = "0.4.0"
+version = "0.4.1"
 
 [[package]]
 name = "sub-seriespack-ffi"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "sub-seriespack-core",
 ]
 
 [[package]]
 name = "sub-seriespack-gpu"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bytemuck",
  "naga",
@@ -748,7 +748,7 @@ dependencies = [
 
 [[package]]
 name = "sub-seriespack-wasm"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "js-sys",
  "sub-seriespack-core",
