@@ -1668,3 +1668,113 @@ fn legacy_archive_without_adaptive_xor_flag_decodes_seamlessly() {
         assert_eq!(a.to_bits(), b.to_bits());
     }
 }
+
+#[test]
+fn single_peek_dexor_positive_negative_and_truncated_eof() {
+    use sub_seriespack_core::VecBitWriter;
+
+    // Exercises positive and negative alpha_sign, delta in 1..=5, Case 0 repeats,
+    // Case 10 4-wide bursts, Case 110 delta transitions, and Case 1110 q transitions.
+    let n = 512usize;
+    let ts: Vec<i64> = (0..n).map(|i| 1_735_689_600_000i64 + (i as i64) * 60_000).collect();
+    let mut ch_pos = Vec::with_capacity(n);
+    let mut ch_neg = Vec::with_capacity(n);
+    let mut ch_wide = Vec::with_capacity(n);
+    let mut ch_varq = Vec::with_capacity(n);
+    for i in 0..n {
+        // delta = 1..2 with interspersed repeats
+        let base = if i % 11 == 0 { i - (i % 3) } else { i };
+        ch_pos.push(((2140 + ((base * 3) % 9)) as f64) / 100.0);
+        ch_neg.push(-(((2140 + ((base * 3) % 9)) as f64) / 100.0));
+        // delta = 4 (tests multi-peek 4-wide path: c10_total_x4 = 64 > 56)
+        ch_wide.push(((500_000 + ((i * 733) % 9_999)) as f64) / 100.0);
+        // frequent q shifts (-4..=+2) including trailing-zero multiples of 100
+        let v = match (i / 5) % 4 {
+            0 => ((12340 + (i % 9) * 3) as f64) / 10_000.0,
+            1 => ((5000 + (i % 7) * 100) as f64) / 100.0,
+            2 => -(((870 + (i % 13)) as f64) * 10.0),
+            _ => ((4200 + (i % 5) * 100) as f64) / 10.0,
+        };
+        ch_varq.push(v);
+    }
+
+    let packed = pack_f64(&ts, &[&ch_pos, &ch_neg, &ch_wide, &ch_varq], 128).unwrap();
+    let arch = SspArchive::open(&packed).unwrap();
+    let dec = arch.decode_all_f64().unwrap();
+    assert_eq!(dec.timestamps, ts);
+    for (ci, src) in [&ch_pos, &ch_neg, &ch_wide, &ch_varq].iter().enumerate() {
+        for (i, (&got, &exp)) in dec.channels[ci].iter().zip(src.iter()).enumerate() {
+            assert_eq!(got.to_bits(), exp.to_bits(), "ch={ci} idx={i}");
+        }
+    }
+
+    // Verify monotonic range query across partial boundary + interior blocks matches exact slice.
+    let q = arch.decode_range_f64(ts[40], ts[410]).unwrap();
+    assert_eq!(q.timestamps, &ts[40..=410]);
+    for (ci, src) in [&ch_pos, &ch_neg, &ch_wide, &ch_varq].iter().enumerate() {
+        for (k, &got) in q.channels[ci].iter().enumerate() {
+            assert_eq!(got.to_bits(), src[40 + k].to_bits(), "range ch={ci} k={k}");
+        }
+    }
+
+    // Verify VecBitWriter multiple flush() calls keep exact bits_written().
+    let mut vw = VecBitWriter::new();
+    vw.write_bits(0b10110, 5).unwrap();
+    vw.flush().unwrap();
+    assert_eq!(vw.bits_written(), 5);
+    vw.write_bits(0b11, 2).unwrap();
+    assert_eq!(vw.bits_written(), 7);
+    vw.flush().unwrap();
+    assert_eq!(vw.bits_written(), 7);
+
+    // Verify truncated block payload through BlockReader::decode_block_f64 yields UnexpectedEof.
+    let single_packed = pack_f64(&ts[..64], &[&ch_pos[..64]], 64).unwrap();
+    let single_arch = SspArchive::open(&single_packed).unwrap();
+    let meta = single_arch.block_metas()[0];
+    let block_bytes =
+        &single_packed[(meta.byte_offset as usize)..(meta.byte_offset as usize + meta.byte_len as usize)];
+    // Locate channel 0 bit_len field: 24-byte header + ts_bytes + 1-byte codec + 8-byte first_bits.
+    let ts_bit_len = u32::from_le_bytes(block_bytes[20..24].try_into().unwrap());
+    let ts_byte_len = (ts_bit_len as usize).div_ceil(8);
+    let ch_bit_len_off = 24 + ts_byte_len + 1 + 8;
+    let orig_ch_bits =
+        u32::from_le_bytes(block_bytes[ch_bit_len_off..ch_bit_len_off + 4].try_into().unwrap());
+    let ch_data_off = ch_bit_len_off + 4;
+    for trunc_bits in [0u32, 1, 2, 5, 11, 23, orig_ch_bits - 1] {
+        let trunc_bytes = (trunc_bits as usize).div_ceil(8);
+        let mut fake = Vec::with_capacity(ch_data_off + trunc_bytes);
+        fake.extend_from_slice(&block_bytes[..ch_bit_len_off]);
+        fake.extend_from_slice(&trunc_bits.to_le_bytes());
+        fake.extend_from_slice(&block_bytes[ch_data_off..ch_data_off + trunc_bytes]);
+        // Build a valid 1-block archive with updated CRC so SspArchive exercises decode_block_into_slice.
+        let mut mod_arch = single_packed.clone();
+        let blk_start = meta.byte_offset as usize;
+        let new_blk_len = fake.len() as u32;
+        let new_crc = crc32c(&fake);
+        mod_arch.truncate(blk_start);
+        mod_arch.extend_from_slice(&fake);
+        let new_index_off = mod_arch.len() as u64;
+        let entry = sub_seriespack_core::BlockIndexEntry {
+            t_first_ms: meta.t_first_ms,
+            t_last_ms: meta.t_last_ms,
+            byte_offset: meta.byte_offset,
+            byte_len: new_blk_len,
+            sample_count: meta.sample_count,
+            channel_minmax: vec![single_arch.block_channel_minmax(0, 0).unwrap()],
+            block_crc32: new_crc,
+        };
+        entry.encode_into(&mut mod_arch);
+        let mut hdr = *single_arch.header();
+        hdr.index_offset = new_index_off;
+        hdr.index_byte_len = (mod_arch.len() - new_index_off as usize) as u32;
+        mod_arch[..SSP1_HEADER_LEN].copy_from_slice(&hdr.encode());
+        // Open may reject too-small blocks at wire-bound check; if open succeeds, decode must return UnexpectedEof.
+        if let Ok(a) = SspArchive::open(&mod_arch) {
+            assert_eq!(
+                a.decode_all_f64(),
+                Err(SeriesError::UnexpectedEof),
+                "archive trunc_bits={trunc_bits}"
+            );
+        }
+    }
+}

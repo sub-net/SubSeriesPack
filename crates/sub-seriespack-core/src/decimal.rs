@@ -167,14 +167,51 @@ pub const fn trunc_f64(x: f64) -> f64 {
     f64::from_bits(bits & !frac_mask)
 }
 
+/// Exact Granlund-Montgomery `(multiplier, shift)` pairs for `div_pow10_u64(x, exp)`
+/// (`(x >> exp) / 5^exp`) for `exp in 0..=15` and all `x < 2^54`.
+///
+/// Replaces 35–95 cycle runtime `idivq` instructions with a single pipelined `u128` multiply-high.
+const POW10_DIV_MAGIC: [(u64, u8); 16] = [
+    (0, 0),                      // 10^0
+    (0xCCCC_CCCC_CCCC_CCCD, 2),  // 10^1  (5^1 = 5)
+    (0xA3D7_0A3D_70A3_D70B, 4),  // 10^2  (5^2 = 25)
+    (0x8312_6E97_8D4F_DF3C, 6),  // 10^3  (5^3 = 125)
+    (0xD1B7_1758_E219_652C, 9),  // 10^4  (5^4 = 625)
+    (0xA7C5_AC47_1B47_8424, 11), // 10^5  (5^5 = 3125)
+    (0x8637_BD05_AF6C_69B6, 13), // 10^6  (5^6 = 15625)
+    (0xD6BF_94D5_E57A_42BD, 16), // 10^7  (5^7 = 78125)
+    (0xABCC_7711_8461_CEFD, 18), // 10^8  (5^8 = 390625)
+    (0x8970_5F41_36B4_A598, 20), // 10^9  (5^9 = 1953125)
+    (0xDBE6_FECE_BDED_D5BF, 23), // 10^10 (5^10 = 9765625)
+    (0xAFEB_FF0B_CB24_AAFF, 25), // 10^11 (5^11 = 48828125)
+    (0x8CBC_CC09_6F50_88CC, 27), // 10^12 (5^12 = 244140625)
+    (0xE12E_1342_4BB4_0E14, 30), // 10^13 (5^13 = 1220703125)
+    (0xB424_DC35_095C_D810, 32), // 10^14 (5^14 = 6103515625)
+    (0x901D_7CF7_3AB0_ACDA, 34), // 10^15 (5^15 = 30517578125)
+];
+
+/// Exact division `x / 10^exp` for `x < 2^54` and `exp in 0..=15` without hardware `div`.
+#[inline(always)]
+pub(crate) fn div_pow10_u64(x: u64, exp: usize) -> u64 {
+    debug_assert!(exp < POW10_DIV_MAGIC.len());
+    debug_assert!(x < (1u64 << 54));
+    if exp == 0 {
+        return x;
+    }
+    let (magic, shift) = POW10_DIV_MAGIC[exp];
+    let y = x >> exp;
+    ((((y as u128) * (magic as u128)) >> 64) as u64) >> shift
+}
+
 /// Rounds a finite `f64` with `|x| < 2^52` to the nearest `i64` (half away from zero).
 #[inline(always)]
 pub fn round_to_i64_f64(x: f64) -> Option<i64> {
-    if !x.is_finite() || abs_f64(x) >= MAX_SCALED_INT_F64 {
-        return None;
+    if abs_f64(x) < MAX_SCALED_INT_F64 {
+        let half = if x >= 0.0 { 0.5 } else { -0.5 };
+        Some((x + half) as i64)
+    } else {
+        None
     }
-    let shifted = if x >= 0.0 { x + 0.5 } else { x - 0.5 };
-    Some(trunc_f64(shifted) as i64)
 }
 
 /// Scales `x` by `10^exp10` for `exp10 in -22..=22` using exact `f64` powers of 10.
@@ -195,6 +232,9 @@ pub fn scale_f64_pow10(x: f64, exp10: i32) -> Option<f64> {
 ///
 /// By Clinger's theorem, whenever `|v_int| < 2^53` and `q in -22..=22`, both operands are
 /// exact in `f64`, so a single IEEE-754 hardware multiply/divide is 100% correctly rounded.
+/// When compiled with hardware FMA (`target_feature = "fma"` + `std`), negative `q in -20..-1`
+/// uses the 106-bit double-double reciprocal FMA (`RECIP10_HI_F64` / `RECIP10_LO_F64`), which
+/// is 100% `to_bits()` identical to `m / POW10_F64[-q]` without hardware `vdivsd`.
 #[inline(always)]
 pub fn decimal_to_f64(v_int: i64, q: i8) -> f64 {
     let m = v_int as f64;
@@ -203,7 +243,12 @@ pub fn decimal_to_f64(v_int: i64, q: i8) -> f64 {
     } else if q > 0 {
         m * POW10_F64[q as usize]
     } else {
-        m / POW10_F64[(-q) as usize]
+        let k = (-q) as usize;
+        #[cfg(all(feature = "std", target_feature = "fma"))]
+        if k <= 20 {
+            return m.mul_add(RECIP10_HI_F64[k], m * RECIP10_LO_F64[k]);
+        }
+        m / POW10_F64[k]
     }
 }
 
@@ -229,14 +274,16 @@ pub fn decimal_to_f32(v_int: i64, q: i8) -> f32 {
 /// not shift decimal prefix boundaries.
 #[inline(always)]
 fn trunc_near_i64(scaled: f64) -> Option<i64> {
-    if !scaled.is_finite() || abs_f64(scaled) >= MAX_SCALED_INT_F64 {
-        return None;
-    }
-    let nearest = round_to_i64_f64(scaled)?;
-    if abs_f64(scaled - (nearest as f64)) < TRUNC_NEAR_EPS {
-        Some(nearest)
+    if abs_f64(scaled) < MAX_SCALED_INT_F64 {
+        let half = if scaled >= 0.0 { 0.5 } else { -0.5 };
+        let nearest = (scaled + half) as i64;
+        if abs_f64(scaled - (nearest as f64)) < TRUNC_NEAR_EPS {
+            Some(nearest)
+        } else {
+            Some(scaled as i64)
+        }
     } else {
-        Some(trunc_f64(scaled) as i64)
+        None
     }
 }
 
@@ -335,6 +382,22 @@ pub fn exact_int_at_q_f32(v: f32, v_bits: u32, q: i8) -> Option<i64> {
 /// with O(1) exponent-based fast rejection when `|v * 10^-q| >= 2^52`.
 #[inline]
 pub fn find_tail_f64(v: f64, v_bits: u64, q_hint: i8) -> Option<(i8, i64)> {
+    find_tail_f64_inner::<false>(v, v_bits, q_hint)
+}
+
+/// Variant of [`find_tail_f64`] when caller already verified `exact_int_at_q_f64(v, v_bits, q_hint)`
+/// returned `None`, avoiding a redundant re-check at `q_hint`.
+#[inline]
+pub(crate) fn find_tail_f64_after_miss(v: f64, v_bits: u64, q_hint: i8) -> Option<(i8, i64)> {
+    find_tail_f64_inner::<true>(v, v_bits, q_hint)
+}
+
+#[inline]
+fn find_tail_f64_inner<const SKIP_HINT: bool>(
+    v: f64,
+    v_bits: u64,
+    q_hint: i8,
+) -> Option<(i8, i64)> {
     if v_bits == 0 {
         return Some((0, 0));
     }
@@ -360,20 +423,22 @@ pub fn find_tail_f64(v: f64, v_bits: u64, q_hint: i8) -> Option<(i8, i64)> {
         }
     };
 
-    if let Some(mut best_int) = near_int(q) {
-        while q < Q_MAX {
-            let next_q = q + 1;
-            if best_int % 10 == 0 {
-                let candidate = best_int / 10;
-                if decimal_to_f64(candidate, next_q).to_bits() == v_bits {
-                    q = next_q;
-                    best_int = candidate;
-                    continue;
+    if !(SKIP_HINT && q == q_hint) {
+        if let Some(mut best_int) = near_int(q) {
+            while q < Q_MAX {
+                let next_q = q + 1;
+                if best_int % 10 == 0 {
+                    let candidate = best_int / 10;
+                    if decimal_to_f64(candidate, next_q).to_bits() == v_bits {
+                        q = next_q;
+                        best_int = candidate;
+                        continue;
+                    }
                 }
+                break;
             }
-            break;
+            return Some((q, best_int));
         }
-        return Some((q, best_int));
     }
 
     // Search upward first if `v * 10^-q` already exceeded 2^52 (e.g. jump from small to huge scale).
@@ -422,6 +487,22 @@ pub fn find_tail_f64(v: f64, v_bits: u64, q_hint: i8) -> Option<(i8, i64)> {
 /// Locality-aware tail coordinate search `get_tail(v, q_hint)` for `f32` with fast reject.
 #[inline]
 pub fn find_tail_f32(v: f32, v_bits: u32, q_hint: i8) -> Option<(i8, i64)> {
+    find_tail_f32_inner::<false>(v, v_bits, q_hint)
+}
+
+/// Variant of [`find_tail_f32`] when caller already verified `exact_int_at_q_f32(v, v_bits, q_hint)`
+/// returned `None`.
+#[inline]
+pub(crate) fn find_tail_f32_after_miss(v: f32, v_bits: u32, q_hint: i8) -> Option<(i8, i64)> {
+    find_tail_f32_inner::<true>(v, v_bits, q_hint)
+}
+
+#[inline]
+fn find_tail_f32_inner<const SKIP_HINT: bool>(
+    v: f32,
+    v_bits: u32,
+    q_hint: i8,
+) -> Option<(i8, i64)> {
     if v_bits == 0 {
         return Some((0, 0));
     }
@@ -447,20 +528,22 @@ pub fn find_tail_f32(v: f32, v_bits: u32, q_hint: i8) -> Option<(i8, i64)> {
         }
     };
 
-    if let Some(mut best_int) = near_int(q) {
-        while q < Q_MAX {
-            let next_q = q + 1;
-            if best_int % 10 == 0 {
-                let candidate = best_int / 10;
-                if decimal_to_f32(candidate, next_q).to_bits() == v_bits {
-                    q = next_q;
-                    best_int = candidate;
-                    continue;
+    if !(SKIP_HINT && q == q_hint) {
+        if let Some(mut best_int) = near_int(q) {
+            while q < Q_MAX {
+                let next_q = q + 1;
+                if best_int % 10 == 0 {
+                    let candidate = best_int / 10;
+                    if decimal_to_f32(candidate, next_q).to_bits() == v_bits {
+                        q = next_q;
+                        best_int = candidate;
+                        continue;
+                    }
                 }
+                break;
             }
-            break;
+            return Some((q, best_int));
         }
-        return Some((q, best_int));
     }
 
     let start_abs_scaled = scale_f64_pow10(abs_f64(v as f64), -(q as i32));
@@ -507,29 +590,24 @@ pub fn find_tail_f32(v: f32, v_bits: u32, q_hint: i8) -> Option<(i8, i64)> {
     None
 }
 
-/// Returns the smallest `d in 0..=max_d` such that `mag < 10^d` via branchless-friendly
-/// binary search over `POW10_I64` (zero divisions).
+/// Returns the smallest `d in 0..=max_d` such that `mag < 10^d` (or `max_d + 1` if
+/// `mag >= 10^max_d`) in `O(1)` using `leading_zeros` + 1 lookup compare (zero divisions).
 #[inline(always)]
 fn decimal_digits_u64(mag: u64, max_d: u8) -> u8 {
     if mag == 0 {
         return 0;
     }
-    let mut lo = 1u8;
-    let mut hi = max_d + 1;
-    while lo < hi {
-        let mid = (lo + hi) >> 1;
-        if mag < (POW10_I64[mid as usize] as u64) {
-            hi = mid;
-        } else {
-            lo = mid + 1;
-        }
-    }
-    lo
+    let bits = 64 - mag.leading_zeros();
+    let approx = ((bits * 1233) >> 12) as usize;
+    let bump = usize::from(approx < POW10_I64.len() && mag >= (POW10_I64[approx] as u64));
+    let d = approx + bump;
+    let cap = (max_d as usize) + 1;
+    d.min(cap) as u8
 }
 
 /// Computes the minimal suffix width `delta in 0..=MAX_DELTA_F64` using an optional cached
-/// `prev_v_int` (at the same `q`) and binary-search `POW10_I64` lower-bound estimation
-/// (replacing per-digit signed divisions).
+/// `prev_v_int` (at the same `q`), `O(1)` `leading_zeros` lower-bound estimation, and
+/// magic-multiplier division (zero runtime `idivq`).
 #[inline]
 pub fn find_min_delta_f64(
     prev_bits: u64,
@@ -554,9 +632,8 @@ pub fn find_min_delta_f64(
             let diff = prev_int.abs_diff(v_int);
             let mut d = decimal_digits_u64(diff, MAX_DELTA_F64);
             if d < MAX_DELTA_F64 {
-                let step = POW10_I64[d as usize];
-                let mut p = prev_int / step;
-                let mut c = v_int / step;
+                let mut p = div_pow10_u64(prev_int.unsigned_abs(), d as usize);
+                let mut c = div_pow10_u64(v_int.unsigned_abs(), d as usize);
                 while p != c && d < MAX_DELTA_F64 {
                     p /= 10;
                     c /= 10;
@@ -616,9 +693,8 @@ pub fn find_min_delta_f32(
             let diff = prev_int.abs_diff(v_int);
             let mut d = decimal_digits_u64(diff, MAX_DELTA_F32);
             if d < MAX_DELTA_F32 {
-                let step = POW10_I64[d as usize];
-                let mut p = prev_int / step;
-                let mut c = v_int / step;
+                let mut p = div_pow10_u64(prev_int.unsigned_abs(), d as usize);
+                let mut c = div_pow10_u64(v_int.unsigned_abs(), d as usize);
                 while p != c && d < MAX_DELTA_F32 {
                     p /= 10;
                     c /= 10;
@@ -651,4 +727,68 @@ pub fn find_min_delta_f32(
         d += 1;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn div_pow10_and_decimal_digits_match_reference() {
+        for (exp, &pow) in POW10_I64.iter().enumerate().take(16) {
+            let denom = pow as u64;
+            let bases = [
+                0u64,
+                1,
+                2,
+                9,
+                10,
+                99,
+                1000,
+                ((1u64 << 53) - 1) / denom,
+            ];
+            for base in bases {
+                for delta in -2i64..=2 {
+                    let x_i128 = (base as i128) * (denom as i128) + (delta as i128);
+                    if (0..(1i128 << 54)).contains(&x_i128) {
+                        let x = x_i128 as u64;
+                        assert_eq!(div_pow10_u64(x, exp), x / denom, "x={x} exp={exp}");
+                    }
+                }
+            }
+        }
+
+        for max_d in [MAX_DELTA_F32, MAX_DELTA_F64] {
+            let mut vals = [0u64; 64];
+            vals[0] = 0;
+            vals[1] = 1;
+            vals[2] = 9;
+            vals[3] = 10;
+            vals[4] = 99;
+            vals[5] = 100;
+            let mut n = 6usize;
+            for &pow in POW10_I64.iter().take(16).skip(1) {
+                let p = pow as u64;
+                if n + 3 <= vals.len() {
+                    vals[n] = p - 1;
+                    vals[n + 1] = p;
+                    vals[n + 2] = p + 1;
+                    n += 3;
+                }
+            }
+            for &v in &vals[..n] {
+                let mut ref_d = 0u8;
+                if v != 0 {
+                    ref_d = max_d + 1;
+                    for d in 1..=max_d {
+                        if v < (POW10_I64[d as usize] as u64) {
+                            ref_d = d;
+                            break;
+                        }
+                    }
+                }
+                assert_eq!(decimal_digits_u64(v, max_d), ref_d, "v={v} max_d={max_d}");
+            }
+        }
+    }
 }

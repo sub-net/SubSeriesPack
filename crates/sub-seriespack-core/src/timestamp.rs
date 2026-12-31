@@ -103,47 +103,31 @@ pub fn decode_dod<R: BitReader>(inp: &mut R) -> Result<i64, SeriesError> {
     }
 }
 
-/// Fast peek-dispatched DoD decoder specialized for [`SliceBitReader`] using single-instruction
-/// `(!peek).leading_zeros()` unary prefix decoding.
+/// Cold escape path for `decode_dod_slice_fast` when 4+ leading ones (`1111` escape code).
 #[cfg(feature = "alloc")]
-#[inline(always)]
-pub(crate) fn decode_dod_fast(inp: &mut SliceBitReader<'_>) -> Result<i64, SeriesError> {
-    let peek = inp.peek_u64(16);
-    let ones = (!peek).leading_zeros();
-    match ones {
-        0 => {
-            inp.consume(1)?;
-            Ok(0)
-        }
-        1 => {
-            inp.consume(9)?;
-            let payload = ((peek >> 55) & 0x7F) as i64;
-            Ok(payload - 63)
-        }
-        2 => {
-            inp.consume(12)?;
-            let payload = ((peek >> 52) & 0x1FF) as i64;
-            Ok(payload - 255)
-        }
-        3 => {
-            inp.consume(16)?;
-            let payload = ((peek >> 48) & 0xFFF) as i64;
-            Ok(payload - 2047)
-        }
-        _ => {
-            inp.consume(10)?;
-            let code = ((peek >> 54) & 0x3F) as u8;
-            if code == 0 {
-                return Err(SeriesError::CorruptedStream("unexpected DoD EOF sentinel"));
-            }
-            if code > 52 {
-                return Err(SeriesError::CorruptedStream("invalid DoD escape bit length"));
-            }
-            let bit_len = code + 12;
-            let zz = inp.read_bits(bit_len)?;
-            Ok(zigzag_decode_i64(zz))
-        }
+#[cold]
+fn decode_dod_escape_fast(
+    inp: &mut SliceBitReader<'_>,
+    peek: u64,
+) -> Result<i64, SeriesError> {
+    inp.consume(10)?;
+    let code = ((peek >> 54) & 0x3F) as u8;
+    if code == 0 {
+        return Err(SeriesError::CorruptedStream("unexpected DoD EOF sentinel"));
     }
+    if code > 52 {
+        return Err(SeriesError::CorruptedStream("invalid DoD escape bit length"));
+    }
+    let bit_len = code + 12;
+    let zz = inp.read_bits(bit_len)?;
+    Ok(zigzag_decode_i64(zz))
+}
+
+#[cfg(feature = "alloc")]
+#[cold]
+#[inline(never)]
+fn err_dod_eof() -> SeriesError {
+    SeriesError::UnexpectedEof
 }
 
 /// Burst-decodes `count` DoD timestamps directly into `dst[..count]` starting from
@@ -151,7 +135,8 @@ pub(crate) fn decode_dod_fast(inp: &mut SliceBitReader<'_>) -> Result<i64, Serie
 ///
 /// Consecutive `0` bits (`D == 0`, constant cadence) are burst-decoded via
 /// `peek.leading_zeros()` into a tight arithmetic-progression fill loop with a single
-/// bit-reader advance per burst.
+/// bit-reader advance per burst; non-zero DoD buckets decode directly from the already-loaded
+/// `peek` window without redundant refills.
 #[cfg(feature = "alloc")]
 pub(crate) fn decode_dod_slice_fast(
     inp: &mut SliceBitReader<'_>,
@@ -165,14 +150,17 @@ pub(crate) fn decode_dod_slice_fast(
         let peek = inp.peek_u64(16);
         let avail = inp.acc_bits() as usize;
         if avail == 0 {
-            return Err(SeriesError::UnexpectedEof);
+            return Err(err_dod_eof());
         }
         // Fast burst path for consecutive `0` (`dod == 0`) bits!
-        let zeros = (peek.leading_zeros() as usize)
-            .min(total - i)
-            .min(avail)
-            .min(inp.bits_remaining() as usize);
-        if zeros > 0 {
+        if (peek as i64) >= 0 {
+            let zeros = (peek.leading_zeros() as usize)
+                .min(total - i)
+                .min(avail)
+                .min(inp.bits_remaining() as usize);
+            if zeros == 0 {
+                return Err(err_dod_eof());
+            }
             if zeros == 64 {
                 inp.consume(64)?;
             } else {
@@ -201,8 +189,29 @@ pub(crate) fn decode_dod_slice_fast(
             continue;
         }
 
-        // Non-zero DoD: dispatch via leading ones.
-        let dod = decode_dod_fast(inp)?;
+        // Non-zero DoD: dispatch directly from already-loaded `peek` (zero redundant refill).
+        let ones = (!peek).leading_zeros();
+        let dod = if ones == 1 {
+            if avail < 9 {
+                return Err(err_dod_eof());
+            }
+            inp.consume_buffered(9);
+            (((peek >> 55) & 0x7F) as i64) - 63
+        } else if ones == 2 {
+            if avail < 12 {
+                return Err(err_dod_eof());
+            }
+            inp.consume_buffered(12);
+            (((peek >> 52) & 0x1FF) as i64) - 255
+        } else if ones == 3 {
+            if avail < 16 {
+                return Err(err_dod_eof());
+            }
+            inp.consume_buffered(16);
+            (((peek >> 48) & 0xFFF) as i64) - 2047
+        } else {
+            decode_dod_escape_fast(inp, peek)?
+        };
         prev_delta = prev_delta.wrapping_add(dod);
         prev_ts = prev_ts.wrapping_add(prev_delta);
         dst[i] = prev_ts;

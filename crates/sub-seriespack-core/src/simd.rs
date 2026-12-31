@@ -17,7 +17,7 @@
 #![cfg(feature = "simd")]
 
 #[cfg(all(feature = "alloc", target_arch = "x86_64"))]
-use crate::bits::{BitReader, BitWriter, SliceBitReader};
+use crate::bits::{BitReader, SliceBitReader, VecBitWriter};
 use crate::decimal::{POW10_F32, POW10_F64};
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::decimal::{RECIP10_HI_F64, RECIP10_LO_F64};
@@ -27,7 +27,10 @@ use crate::decimal::{
     Q_MIN,
 };
 #[cfg(all(feature = "alloc", target_arch = "x86_64"))]
-use crate::dexor::{read_suffix_fast, DeXorValueStateF64, EX_BYPASS_THRESHOLD, EX_MAX_EL_F64, EX_RHO};
+use crate::dexor::{
+    cold_corrupted, cold_corrupted_or_eof, cold_corrupted_or_eof_after, cold_eof, read_suffix_fast,
+    DeXorValueStateF64, EX_BYPASS_THRESHOLD, EX_MAX_EL_F64, EX_RHO,
+};
 #[cfg(all(feature = "alloc", target_arch = "x86_64"))]
 use crate::error::SeriesError;
 
@@ -141,10 +144,10 @@ pub(crate) fn try_decode_f64_block_simd(
 /// Returns `None` if AVX2 is unavailable.
 #[cfg(feature = "alloc")]
 #[inline]
-pub(crate) fn try_encode_f64_block_simd<W: crate::bits::BitWriter>(
+pub(crate) fn try_encode_f64_block_simd(
     state: &mut crate::dexor::DeXorValueStateF64,
     slice: &[f64],
-    out: &mut W,
+    out: &mut crate::bits::VecBitWriter,
 ) -> Option<Result<(), crate::error::SeriesError>> {
     #[cfg(target_arch = "x86_64")]
     {
@@ -590,20 +593,18 @@ unsafe fn decode_f64_block_avx2_fma(
 ) -> Result<(), SeriesError> {
     use core::arch::x86_64::{
         _mm256_add_epi64, _mm256_castsi256_pd, _mm256_fmadd_pd, _mm256_mul_pd, _mm256_set1_epi64x,
-        _mm256_set1_pd, _mm256_set_epi64x, _mm256_storeu_pd, _mm256_sub_pd,
+        _mm256_set1_pd, _mm256_set_epi64x, _mm256_storeu_pd, _mm256_sub_epi64, _mm256_sub_pd,
     };
 
     let n = dst.len();
     if n == 0 {
         return Ok(());
     }
-    let mut last_val = f64::from_bits(first_bits);
-    dst[0] = last_val;
+    dst[0] = f64::from_bits(first_bits);
     if n == 1 {
         return Ok(());
     }
 
-    let magic_i = _mm256_set1_epi64x(MAGIC_BIAS_I64);
     let magic_f = _mm256_set1_pd(MAGIC_BIAS_F64);
 
     let mut prev_alpha_sign = 0i8;
@@ -616,32 +617,43 @@ unsafe fn decode_f64_block_avx2_fma(
 
     let mut c10_width = 0u8;
     let mut c10_total_bits = 2u8;
+    let mut c10_total_x4 = 8u8;
     let mut c10_need_bits = 13u8;
     let mut c10_limit = 1u64;
+    let mut c10_fits_magic = false;
+    let mut c10_always_in_range = false;
     let mut c10_scale = 1.0f64;
     let mut c10_r_hi = RECIP10_HI_F64[0];
     let mut c10_r_lo = RECIP10_LO_F64[0];
     let mut c10_scale_v = _mm256_set1_pd(1.0);
     let mut c10_r_hi_v = _mm256_set1_pd(c10_r_hi);
     let mut c10_r_lo_v = _mm256_set1_pd(c10_r_lo);
+    let mut c10_alpha_biased_v = _mm256_set1_epi64x(MAGIC_BIAS_I64);
 
     let mut idx = 1usize;
     while idx < n {
-        let peek = inp.peek_u64(c10_need_bits);
+        let mut peek = inp.peek_u64(c10_need_bits);
 
         // Case 0: exact bit repeat — burst-fill consecutive 0 bits with zero arithmetic!
         if (peek as i64) >= 0 {
             let avail = (inp.acc_bits() as usize).min(inp.bits_remaining() as usize);
             let zeros = (peek.leading_zeros() as usize).min(n - idx).min(avail);
             if zeros == 0 {
-                return Err(SeriesError::UnexpectedEof);
+                return Err(cold_eof());
             }
             if zeros == 64 {
                 inp.consume(64)?;
             } else {
                 inp.consume_buffered(zeros as u8);
             }
-            dst[idx..idx + zeros].fill(last_val);
+            let last_val = dst[idx - 1];
+            if zeros <= 4 {
+                for slot in &mut dst[idx..idx + zeros] {
+                    *slot = last_val;
+                }
+            } else {
+                dst[idx..idx + zeros].fill(last_val);
+            }
             idx += zeros;
             continue;
         }
@@ -649,104 +661,148 @@ unsafe fn decode_f64_block_avx2_fma(
         // Case 10: reuse (prev_q, prev_delta, prev_alpha) — bit 63 == 1, bit 62 == 0.
         if (peek & 0x4000_0000_0000_0000) == 0 {
             if !alpha_valid {
-                return Err(SeriesError::CorruptedStream(
+                return Err(cold_corrupted_or_eof_after(
+                    inp,
+                    2,
                     "DeXOR case 10 without valid cached prefix",
                 ));
             }
 
-            // Fast in-register 4-wide AVX2+FMA Case-10 burst (zero vdivpd!).
-            if idx + 4 <= n && prev_delta > 0 && prev_alpha_sign != 0 {
-                let mut v_ints = [0i64; 4];
-                let mut k = 0usize;
-                let mut cur_peek = peek;
-                while k < 4 {
-                    if (cur_peek as i64) >= 0 || (cur_peek & 0x4000_0000_0000_0000) != 0 {
-                        break;
-                    }
-                    inp.consume(c10_total_bits)?;
-                    let mag = (cur_peek << 2) >> (64 - c10_width);
-                    if mag >= c10_limit {
-                        return Err(SeriesError::CorruptedStream(
-                            "DeXOR suffix exceeds 10^delta",
-                        ));
-                    }
-                    let beta = if prev_alpha_sign < 0 {
-                        -(mag as i64)
-                    } else {
-                        mag as i64
-                    };
-                    let vi = prev_alpha_scaled + beta;
-                    if vi.unsigned_abs() >= (F64_MAX_EXACT_INT as u64) {
-                        return Err(SeriesError::CorruptedStream("DeXOR mantissa out of range"));
-                    }
-                    v_ints[k] = vi;
-                    k += 1;
-                    if k < 4 {
-                        cur_peek = inp.peek_u64(c10_need_bits);
-                    }
-                }
-
-                if k == 4
-                    && fits_magic_bias_i64(v_ints[0])
-                    && fits_magic_bias_i64(v_ints[1])
-                    && fits_magic_bias_i64(v_ints[2])
-                    && fits_magic_bias_i64(v_ints[3])
-                {
-                    let vi = _mm256_set_epi64x(v_ints[3], v_ints[2], v_ints[1], v_ints[0]);
-                    let vf =
-                        _mm256_sub_pd(_mm256_castsi256_pd(_mm256_add_epi64(vi, magic_i)), magic_f);
-                    let out = if prev_q < 0 {
-                        _mm256_fmadd_pd(vf, c10_r_hi_v, _mm256_mul_pd(vf, c10_r_lo_v))
-                    } else if prev_q > 0 {
-                        _mm256_mul_pd(vf, c10_scale_v)
-                    } else {
-                        vf
-                    };
-                    // SAFETY: `idx + 4 <= n == dst.len()` checked above.
-                    unsafe {
-                        _mm256_storeu_pd(dst.as_mut_ptr().add(idx), out);
-                    }
-                    last_val = dst[idx + 3];
-                    idx += 4;
-                    continue;
-                }
-
-                // Short 1..3 Case-10 run (or rare |v_int| >= 2^51): emit directly with scalar FMA.
-                if prev_q < 0 {
-                    for &vi in &v_ints[..k] {
-                        // SAFETY: AVX2 + FMA enabled on enclosing function.
-                        let val = unsafe { div_pow10_sd_fma(vi as f64, c10_r_hi, c10_r_lo) };
-                        dst[idx] = val;
-                        last_val = val;
-                        idx += 1;
-                    }
-                } else if prev_q > 0 {
-                    for &vi in &v_ints[..k] {
-                        let val = (vi as f64) * c10_scale;
-                        dst[idx] = val;
-                        last_val = val;
-                        idx += 1;
+            // Fast in-register 4-wide AVX2+FMA Case-10 burst (zero vdivpd, zero 256->64 store-fwd stall!).
+            if idx + 4 <= n && prev_delta > 0 && prev_alpha_sign != 0 && c10_fits_magic {
+                if c10_total_x4 <= 56 {
+                    // Single-peek 4-wide fast path (delta in 1..=3: 24..=48 bits in one u64 peek!).
+                    peek = inp.peek_u64(c10_total_x4);
+                    if inp.acc_bits() >= c10_total_x4 {
+                        let w1 = peek << c10_total_bits;
+                        let w2 = w1 << c10_total_bits;
+                        let w3 = w2 << c10_total_bits;
+                        let tag_diff = ((w1 ^ 0x8000_0000_0000_0000)
+                            | (w2 ^ 0x8000_0000_0000_0000)
+                            | (w3 ^ 0x8000_0000_0000_0000))
+                            >> 62;
+                        if tag_diff == 0 {
+                            let sh = 64 - c10_width;
+                            let m0 = (peek << 2) >> sh;
+                            let m1 = (w1 << 2) >> sh;
+                            let m2 = (w2 << 2) >> sh;
+                            let m3 = (w3 << 2) >> sh;
+                            if m0.max(m1).max(m2).max(m3) >= c10_limit {
+                                return Err(cold_corrupted_or_eof_after(
+                                    inp,
+                                    c10_total_x4,
+                                    "DeXOR suffix exceeds 10^delta",
+                                ));
+                            }
+                            inp.consume_buffered(c10_total_x4);
+                            let mv =
+                                _mm256_set_epi64x(m3 as i64, m2 as i64, m1 as i64, m0 as i64);
+                            let biased = if prev_alpha_sign < 0 {
+                                _mm256_sub_epi64(c10_alpha_biased_v, mv)
+                            } else {
+                                _mm256_add_epi64(c10_alpha_biased_v, mv)
+                            };
+                            let vf = _mm256_sub_pd(_mm256_castsi256_pd(biased), magic_f);
+                            let out = if prev_q < 0 {
+                                _mm256_fmadd_pd(vf, c10_r_hi_v, _mm256_mul_pd(vf, c10_r_lo_v))
+                            } else if prev_q > 0 {
+                                _mm256_mul_pd(vf, c10_scale_v)
+                            } else {
+                                vf
+                            };
+                            // SAFETY: `idx + 4 <= n == dst.len()` checked above.
+                            unsafe {
+                                _mm256_storeu_pd(dst.as_mut_ptr().add(idx), out);
+                            }
+                            idx += 4;
+                            continue;
+                        }
                     }
                 } else {
-                    for &vi in &v_ints[..k] {
-                        let val = vi as f64;
+                    // Multi-peek 4-wide burst for wider suffixes (delta >= 4).
+                    let mut mags = [0i64; 4];
+                    let mut k = 0usize;
+                    let mut cur_peek = peek;
+                    let sh = 64 - c10_width;
+                    while k < 4 {
+                        if (cur_peek as i64) >= 0 || (cur_peek & 0x4000_0000_0000_0000) != 0 {
+                            break;
+                        }
+                        if inp.acc_bits() < c10_total_bits {
+                            return Err(cold_eof());
+                        }
+                        inp.consume_buffered(c10_total_bits);
+                        let mag = (cur_peek << 2) >> sh;
+                        if mag >= c10_limit {
+                            return Err(cold_corrupted_or_eof(
+                                inp,
+                                "DeXOR suffix exceeds 10^delta",
+                            ));
+                        }
+                        mags[k] = mag as i64;
+                        k += 1;
+                        if k < 4 {
+                            cur_peek = inp.peek_u64(c10_need_bits);
+                        }
+                    }
+
+                    if k == 4 {
+                        let mv = _mm256_set_epi64x(mags[3], mags[2], mags[1], mags[0]);
+                        let biased = if prev_alpha_sign < 0 {
+                            _mm256_sub_epi64(c10_alpha_biased_v, mv)
+                        } else {
+                            _mm256_add_epi64(c10_alpha_biased_v, mv)
+                        };
+                        let vf = _mm256_sub_pd(_mm256_castsi256_pd(biased), magic_f);
+                        let out = if prev_q < 0 {
+                            _mm256_fmadd_pd(vf, c10_r_hi_v, _mm256_mul_pd(vf, c10_r_lo_v))
+                        } else if prev_q > 0 {
+                            _mm256_mul_pd(vf, c10_scale_v)
+                        } else {
+                            vf
+                        };
+                        // SAFETY: `idx + 4 <= n == dst.len()` checked above.
+                        unsafe {
+                            _mm256_storeu_pd(dst.as_mut_ptr().add(idx), out);
+                        }
+                        idx += 4;
+                        continue;
+                    }
+
+                    for &mag in &mags[..k] {
+                        let vi = if prev_alpha_sign < 0 {
+                            prev_alpha_scaled - mag
+                        } else {
+                            prev_alpha_scaled + mag
+                        };
+                        let val = if prev_q < 0 {
+                            // SAFETY: AVX2 + FMA enabled on enclosing function.
+                            unsafe { div_pow10_sd_fma(vi as f64, c10_r_hi, c10_r_lo) }
+                        } else if prev_q > 0 {
+                            (vi as f64) * c10_scale
+                        } else {
+                            vi as f64
+                        };
                         dst[idx] = val;
-                        last_val = val;
                         idx += 1;
                     }
+                    continue;
                 }
-                continue;
             }
 
-            // Single-lane Case 10 (tail < 4 samples, delta == 0, or alpha_sign == 0).
-            inp.consume(c10_total_bits)?;
+            // Single-lane Case 10 (tail < 4 samples, mixed Case 0/10, delta == 0, or alpha_sign == 0).
+            if inp.acc_bits() < c10_total_bits {
+                return Err(cold_eof());
+            }
+            inp.consume_buffered(c10_total_bits);
             let beta = if prev_delta == 0 {
                 0i64
             } else if prev_alpha_sign == 0 {
                 let neg = ((peek >> 61) & 1) != 0;
                 let mag = (peek << 3) >> (64 - c10_width);
                 if mag >= c10_limit {
-                    return Err(SeriesError::CorruptedStream(
+                    return Err(cold_corrupted_or_eof(
+                        inp,
                         "DeXOR suffix exceeds 10^delta",
                     ));
                 }
@@ -754,7 +810,8 @@ unsafe fn decode_f64_block_avx2_fma(
             } else {
                 let mag = (peek << 2) >> (64 - c10_width);
                 if mag >= c10_limit {
-                    return Err(SeriesError::CorruptedStream(
+                    return Err(cold_corrupted_or_eof(
+                        inp,
                         "DeXOR suffix exceeds 10^delta",
                     ));
                 }
@@ -765,8 +822,8 @@ unsafe fn decode_f64_block_avx2_fma(
                 }
             };
             let v_int = prev_alpha_scaled + beta;
-            if v_int.unsigned_abs() >= (F64_MAX_EXACT_INT as u64) {
-                return Err(SeriesError::CorruptedStream("DeXOR mantissa out of range"));
+            if !c10_always_in_range && v_int.unsigned_abs() >= (F64_MAX_EXACT_INT as u64) {
+                return Err(cold_corrupted_or_eof(inp, "DeXOR mantissa out of range"));
             }
             let val = if prev_q < 0 {
                 // SAFETY: AVX2 + FMA enabled on enclosing function.
@@ -777,43 +834,79 @@ unsafe fn decode_f64_block_avx2_fma(
                 v_int as f64
             };
             dst[idx] = val;
-            last_val = val;
             idx += 1;
             continue;
         }
 
-        // Cold transition cases (110 / 1110 / 1111): materialize prev_bits lazily.
-        let prev_bits = last_val.to_bits();
+        // Cold transition cases (110 / 1110 / 1111): materialize prev_bits lazily from dst[idx - 1].
+        let prev_bits = dst[idx - 1].to_bits();
         let ones = (!peek).leading_zeros();
 
         if ones == 2 {
-            inp.consume(7)?;
+            if inp.acc_bits() < 7 {
+                return Err(cold_eof());
+            }
             let delta = ((peek >> 57) & 0xF) as u8;
             if delta > MAX_DELTA_F64 {
-                return Err(SeriesError::CorruptedStream("invalid DeXOR F64 delta"));
+                return Err(cold_corrupted_or_eof_after(
+                    inp,
+                    7,
+                    "invalid DeXOR F64 delta",
+                ));
             }
             let (alpha_sign, alpha_scaled) = compute_alpha_pair_f64(prev_bits, prev_q, delta);
-            let beta = read_suffix_fast(alpha_sign, delta, inp)?;
-            let v_int = alpha_scaled
-                .checked_add(beta)
-                .ok_or(SeriesError::CorruptedStream("DeXOR mantissa overflow"))?;
+            let width = L_BAR[delta as usize];
+            let limit = POW10_I64[delta as usize] as u64;
+            let beta = if delta == 0 {
+                inp.consume_buffered(7);
+                0i64
+            } else {
+                let need_suffix = if alpha_sign == 0 { width + 1 } else { width };
+                let total = 7 + need_suffix;
+                if total <= 57 && inp.acc_bits() >= total {
+                    inp.consume_buffered(total);
+                    let (neg, mag) = if alpha_sign == 0 {
+                        (((peek >> 56) & 1) != 0, (peek << 8) >> (64 - width))
+                    } else {
+                        (alpha_sign < 0, (peek << 7) >> (64 - width))
+                    };
+                    if mag >= limit {
+                        return Err(cold_corrupted_or_eof(
+                            inp,
+                            "DeXOR suffix exceeds 10^delta",
+                        ));
+                    }
+                    if neg { -(mag as i64) } else { mag as i64 }
+                } else {
+                    inp.consume(7)?;
+                    read_suffix_fast(alpha_sign, delta, inp)?
+                }
+            };
+            let Some(v_int) = alpha_scaled.checked_add(beta) else {
+                return Err(cold_corrupted_or_eof(inp, "DeXOR mantissa overflow"));
+            };
             if v_int.unsigned_abs() >= (F64_MAX_EXACT_INT as u64) {
-                return Err(SeriesError::CorruptedStream("DeXOR mantissa out of range"));
+                return Err(cold_corrupted_or_eof(inp, "DeXOR mantissa out of range"));
             }
             prev_delta = delta;
             prev_alpha_sign = alpha_sign;
             prev_alpha_scaled = alpha_scaled;
             alpha_valid = true;
-            c10_width = L_BAR[delta as usize];
+            c10_width = width;
             c10_total_bits = if delta == 0 {
                 2
             } else if alpha_sign == 0 {
-                c10_width + 3
+                width + 3
             } else {
-                c10_width + 2
+                width + 2
             };
+            c10_total_x4 = c10_total_bits.saturating_mul(4);
             c10_need_bits = c10_total_bits.max(13);
-            c10_limit = POW10_I64[delta as usize] as u64;
+            c10_limit = limit;
+            let max_abs_vi = alpha_scaled.unsigned_abs().saturating_add(limit - 1);
+            c10_fits_magic = max_abs_vi < (MAGIC_BIAS_LIMIT_I64 as u64);
+            c10_always_in_range = max_abs_vi < (F64_MAX_EXACT_INT as u64);
+            c10_alpha_biased_v = _mm256_set1_epi64x(alpha_scaled.wrapping_add(MAGIC_BIAS_I64));
 
             let val = if prev_q < 0 {
                 // SAFETY: AVX2 + FMA enabled on enclosing function.
@@ -824,42 +917,82 @@ unsafe fn decode_f64_block_avx2_fma(
                 v_int as f64
             };
             dst[idx] = val;
-            last_val = val;
             idx += 1;
         } else if ones == 3 {
-            inp.consume(13)?;
+            if inp.acc_bits() < 13 {
+                return Err(cold_eof());
+            }
             let q_enc = ((peek >> 55) & 0x1F) as i8;
             let q = q_enc - Q_BIAS;
             if !(Q_MIN..=Q_MAX).contains(&q) {
-                return Err(SeriesError::CorruptedStream("invalid DeXOR tail q"));
+                return Err(cold_corrupted_or_eof_after(
+                    inp,
+                    13,
+                    "invalid DeXOR tail q",
+                ));
             }
             let delta = ((peek >> 51) & 0xF) as u8;
             if delta > MAX_DELTA_F64 {
-                return Err(SeriesError::CorruptedStream("invalid DeXOR F64 delta"));
+                return Err(cold_corrupted_or_eof_after(
+                    inp,
+                    13,
+                    "invalid DeXOR F64 delta",
+                ));
             }
             let (alpha_sign, alpha_scaled) = compute_alpha_pair_f64(prev_bits, q, delta);
-            let beta = read_suffix_fast(alpha_sign, delta, inp)?;
-            let v_int = alpha_scaled
-                .checked_add(beta)
-                .ok_or(SeriesError::CorruptedStream("DeXOR mantissa overflow"))?;
+            let width = L_BAR[delta as usize];
+            let limit = POW10_I64[delta as usize] as u64;
+            let beta = if delta == 0 {
+                inp.consume_buffered(13);
+                0i64
+            } else {
+                let need_suffix = if alpha_sign == 0 { width + 1 } else { width };
+                let total = 13 + need_suffix;
+                if total <= 57 && inp.acc_bits() >= total {
+                    inp.consume_buffered(total);
+                    let (neg, mag) = if alpha_sign == 0 {
+                        (((peek >> 50) & 1) != 0, (peek << 14) >> (64 - width))
+                    } else {
+                        (alpha_sign < 0, (peek << 13) >> (64 - width))
+                    };
+                    if mag >= limit {
+                        return Err(cold_corrupted_or_eof(
+                            inp,
+                            "DeXOR suffix exceeds 10^delta",
+                        ));
+                    }
+                    if neg { -(mag as i64) } else { mag as i64 }
+                } else {
+                    inp.consume(13)?;
+                    read_suffix_fast(alpha_sign, delta, inp)?
+                }
+            };
+            let Some(v_int) = alpha_scaled.checked_add(beta) else {
+                return Err(cold_corrupted_or_eof(inp, "DeXOR mantissa overflow"));
+            };
             if v_int.unsigned_abs() >= (F64_MAX_EXACT_INT as u64) {
-                return Err(SeriesError::CorruptedStream("DeXOR mantissa out of range"));
+                return Err(cold_corrupted_or_eof(inp, "DeXOR mantissa out of range"));
             }
             prev_q = q;
             prev_delta = delta;
             prev_alpha_sign = alpha_sign;
             prev_alpha_scaled = alpha_scaled;
             alpha_valid = true;
-            c10_width = L_BAR[delta as usize];
+            c10_width = width;
             c10_total_bits = if delta == 0 {
                 2
             } else if alpha_sign == 0 {
-                c10_width + 3
+                width + 3
             } else {
-                c10_width + 2
+                width + 2
             };
+            c10_total_x4 = c10_total_bits.saturating_mul(4);
             c10_need_bits = c10_total_bits.max(13);
-            c10_limit = POW10_I64[delta as usize] as u64;
+            c10_limit = limit;
+            let max_abs_vi = alpha_scaled.unsigned_abs().saturating_add(limit - 1);
+            c10_fits_magic = max_abs_vi < (MAGIC_BIAS_LIMIT_I64 as u64);
+            c10_always_in_range = max_abs_vi < (F64_MAX_EXACT_INT as u64);
+            c10_alpha_biased_v = _mm256_set1_epi64x(alpha_scaled.wrapping_add(MAGIC_BIAS_I64));
             let q_abs = q.unsigned_abs() as usize;
             c10_scale = POW10_F64[q_abs];
             c10_r_hi = RECIP10_HI_F64[q_abs];
@@ -877,7 +1010,6 @@ unsafe fn decode_f64_block_avx2_fma(
                 v_int as f64
             };
             dst[idx] = val;
-            last_val = val;
             idx += 1;
         } else {
             inp.consume(4)?;
@@ -896,9 +1028,7 @@ unsafe fn decode_f64_block_avx2_fma(
                 let prev_exp = ((prev_bits >> 52) & 0x7FF) as i32;
                 let new_exp = prev_exp + es;
                 if !(0..=2047).contains(&new_exp) {
-                    return Err(SeriesError::CorruptedStream(
-                        "DeXOR exception exponent out of range",
-                    ));
+                    return Err(cold_corrupted("DeXOR exception exponent out of range"));
                 }
                 let sign_and_frac = inp.read_bits(53)?;
                 let sign = sign_and_frac >> 52;
@@ -916,8 +1046,7 @@ unsafe fn decode_f64_block_avx2_fma(
             };
             alpha_valid = false;
             c10_need_bits = 13;
-            last_val = f64::from_bits(v_bits);
-            dst[idx] = last_val;
+            dst[idx] = f64::from_bits(v_bits);
             idx += 1;
         }
     }
@@ -927,10 +1056,10 @@ unsafe fn decode_f64_block_avx2_fma(
 
 #[cfg(all(feature = "alloc", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn encode_f64_block_avx2_fma<W: BitWriter>(
+unsafe fn encode_f64_block_avx2_fma(
     state: &mut DeXorValueStateF64,
     slice: &[f64],
-    out: &mut W,
+    out: &mut VecBitWriter,
 ) -> Result<(), SeriesError> {
     use core::arch::x86_64::{
         _mm256_add_pd, _mm256_and_pd, _mm256_castpd_si256, _mm256_castsi256_pd, _mm256_cmp_pd,
@@ -955,23 +1084,24 @@ unsafe fn encode_f64_block_avx2_fma<W: BitWriter>(
     let mut v_ints = [0i64; 4];
 
     while i + 4 <= n {
+        let chunk = &slice[i..i + 4];
         // Bypass AVX2 decimal pre-conversion immediately during sustained high-precision
         // exception runs so `high_precision_dp16` incurs zero float-scaling overhead.
         if state.ex_run() >= EX_BYPASS_THRESHOLD {
-            for &v in &slice[i..i + 4] {
+            for &v in chunk {
                 state.encode_next(v, out)?;
             }
             i += 4;
             continue;
         }
 
-        // SAFETY: `i + 4 <= n == slice.len()` guarantees 4 valid `f64` elements.
-        let v = unsafe { _mm256_loadu_pd(slice.as_ptr().add(i)) };
+        // SAFETY: `chunk.len() == 4` guarantees 4 valid `f64` elements.
+        let v = unsafe { _mm256_loadu_pd(chunk.as_ptr()) };
         let prev_v = _mm256_set1_epi64x(state.prev_bits() as i64);
         let eq_prev = _mm256_cmpeq_epi64(_mm256_castpd_si256(v), prev_v);
         if _mm256_movemask_pd(_mm256_castsi256_pd(eq_prev)) == 0xF {
             // All 4 consecutive samples are exact IEEE-754 repeats of prev_bits!
-            out.write_bits(0, 4)?;
+            out.write_bits_masked(0, 4);
             i += 4;
             continue;
         }
@@ -1012,10 +1142,10 @@ unsafe fn encode_f64_block_avx2_fma<W: BitWriter>(
         }
         let valid_mask = _mm256_movemask_pd(ok) as u8;
 
-        for (k, &vi_k) in v_ints.iter().enumerate() {
-            let val = slice[i + k];
+        for k in 0..4 {
+            let val = chunk[k];
             if state.prev_q() == q_batch && ((valid_mask >> k) & 1) != 0 {
-                state.encode_next_precomputed(val, vi_k, out)?;
+                state.encode_next_precomputed(val, v_ints[k], out)?;
             } else {
                 state.encode_next(val, out)?;
             }
@@ -1042,20 +1172,18 @@ unsafe fn decode_f64_block_avx2(
 ) -> Result<(), SeriesError> {
     use core::arch::x86_64::{
         _mm256_add_epi64, _mm256_castsi256_pd, _mm256_div_pd, _mm256_mul_pd, _mm256_set1_epi64x,
-        _mm256_set1_pd, _mm256_set_epi64x, _mm256_storeu_pd, _mm256_sub_pd,
+        _mm256_set1_pd, _mm256_set_epi64x, _mm256_storeu_pd, _mm256_sub_epi64, _mm256_sub_pd,
     };
 
     let n = dst.len();
     if n == 0 {
         return Ok(());
     }
-    let mut last_val = f64::from_bits(first_bits);
-    dst[0] = last_val;
+    dst[0] = f64::from_bits(first_bits);
     if n == 1 {
         return Ok(());
     }
 
-    let magic_i = _mm256_set1_epi64x(MAGIC_BIAS_I64);
     let magic_f = _mm256_set1_pd(MAGIC_BIAS_F64);
 
     let mut prev_alpha_sign = 0i8;
@@ -1068,28 +1196,39 @@ unsafe fn decode_f64_block_avx2(
 
     let mut c10_width = 0u8;
     let mut c10_total_bits = 2u8;
+    let mut c10_total_x4 = 8u8;
     let mut c10_need_bits = 13u8;
     let mut c10_limit = 1u64;
+    let mut c10_fits_magic = false;
+    let mut c10_always_in_range = false;
     let mut c10_scale = 1.0f64;
     let mut c10_scale_v = _mm256_set1_pd(1.0);
+    let mut c10_alpha_biased_v = _mm256_set1_epi64x(MAGIC_BIAS_I64);
 
     let mut idx = 1usize;
     while idx < n {
-        let peek = inp.peek_u64(c10_need_bits);
+        let mut peek = inp.peek_u64(c10_need_bits);
 
         // Case 0: exact bit repeat — burst-fill consecutive 0 bits with zero divisions!
         if (peek as i64) >= 0 {
             let avail = (inp.acc_bits() as usize).min(inp.bits_remaining() as usize);
             let zeros = (peek.leading_zeros() as usize).min(n - idx).min(avail);
             if zeros == 0 {
-                return Err(SeriesError::UnexpectedEof);
+                return Err(cold_eof());
             }
             if zeros == 64 {
                 inp.consume(64)?;
             } else {
                 inp.consume_buffered(zeros as u8);
             }
-            dst[idx..idx + zeros].fill(last_val);
+            let last_val = dst[idx - 1];
+            if zeros <= 4 {
+                for slot in &mut dst[idx..idx + zeros] {
+                    *slot = last_val;
+                }
+            } else {
+                dst[idx..idx + zeros].fill(last_val);
+            }
             idx += zeros;
             continue;
         }
@@ -1097,102 +1236,145 @@ unsafe fn decode_f64_block_avx2(
         // Case 10: reuse (prev_q, prev_delta, prev_alpha) — bit 63 == 1, bit 62 == 0.
         if (peek & 0x4000_0000_0000_0000) == 0 {
             if !alpha_valid {
-                return Err(SeriesError::CorruptedStream(
+                return Err(cold_corrupted_or_eof_after(
+                    inp,
+                    2,
                     "DeXOR case 10 without valid cached prefix",
                 ));
             }
 
             // Fast in-register 4-wide AVX2 Case-10 burst when steady (`delta > 0`, `alpha_sign != 0`).
-            if idx + 4 <= n && prev_delta > 0 && prev_alpha_sign != 0 {
-                let mut v_ints = [0i64; 4];
-                let mut k = 0usize;
-                let mut cur_peek = peek;
-                while k < 4 {
-                    if (cur_peek as i64) >= 0 || (cur_peek & 0x4000_0000_0000_0000) != 0 {
-                        break;
-                    }
-                    inp.consume(c10_total_bits)?;
-                    let mag = (cur_peek << 2) >> (64 - c10_width);
-                    if mag >= c10_limit {
-                        return Err(SeriesError::CorruptedStream(
-                            "DeXOR suffix exceeds 10^delta",
-                        ));
-                    }
-                    let beta = if prev_alpha_sign < 0 {
-                        -(mag as i64)
-                    } else {
-                        mag as i64
-                    };
-                    let vi = prev_alpha_scaled + beta;
-                    if vi.unsigned_abs() >= (F64_MAX_EXACT_INT as u64) {
-                        return Err(SeriesError::CorruptedStream("DeXOR mantissa out of range"));
-                    }
-                    v_ints[k] = vi;
-                    k += 1;
-                    if k < 4 {
-                        cur_peek = inp.peek_u64(c10_need_bits);
-                    }
-                }
-
-                if k == 4
-                    && fits_magic_bias_i64(v_ints[0])
-                    && fits_magic_bias_i64(v_ints[1])
-                    && fits_magic_bias_i64(v_ints[2])
-                    && fits_magic_bias_i64(v_ints[3])
-                {
-                    let vi = _mm256_set_epi64x(v_ints[3], v_ints[2], v_ints[1], v_ints[0]);
-                    let vf = _mm256_sub_pd(_mm256_castsi256_pd(_mm256_add_epi64(vi, magic_i)), magic_f);
-                    let out = if prev_q < 0 {
-                        _mm256_div_pd(vf, c10_scale_v)
-                    } else if prev_q > 0 {
-                        _mm256_mul_pd(vf, c10_scale_v)
-                    } else {
-                        vf
-                    };
-                    // SAFETY: `idx + 4 <= n == dst.len()` checked above.
-                    unsafe {
-                        _mm256_storeu_pd(dst.as_mut_ptr().add(idx), out);
-                    }
-                    last_val = dst[idx + 3];
-                    idx += 4;
-                    continue;
-                }
-
-                // Short 1..3 Case-10 run (or rare |v_int| >= 2^51): emit directly with VEX scalar.
-                if prev_q < 0 {
-                    for &vi in &v_ints[..k] {
-                        let val = (vi as f64) / c10_scale;
-                        dst[idx] = val;
-                        last_val = val;
-                        idx += 1;
-                    }
-                } else if prev_q > 0 {
-                    for &vi in &v_ints[..k] {
-                        let val = (vi as f64) * c10_scale;
-                        dst[idx] = val;
-                        last_val = val;
-                        idx += 1;
+            if idx + 4 <= n && prev_delta > 0 && prev_alpha_sign != 0 && c10_fits_magic {
+                if c10_total_x4 <= 56 {
+                    peek = inp.peek_u64(c10_total_x4);
+                    if inp.acc_bits() >= c10_total_x4 {
+                        let w1 = peek << c10_total_bits;
+                        let w2 = w1 << c10_total_bits;
+                        let w3 = w2 << c10_total_bits;
+                        let tag_diff = ((w1 ^ 0x8000_0000_0000_0000)
+                            | (w2 ^ 0x8000_0000_0000_0000)
+                            | (w3 ^ 0x8000_0000_0000_0000))
+                            >> 62;
+                        if tag_diff == 0 {
+                            let sh = 64 - c10_width;
+                            let m0 = (peek << 2) >> sh;
+                            let m1 = (w1 << 2) >> sh;
+                            let m2 = (w2 << 2) >> sh;
+                            let m3 = (w3 << 2) >> sh;
+                            if m0.max(m1).max(m2).max(m3) >= c10_limit {
+                                return Err(cold_corrupted_or_eof_after(
+                                    inp,
+                                    c10_total_x4,
+                                    "DeXOR suffix exceeds 10^delta",
+                                ));
+                            }
+                            inp.consume_buffered(c10_total_x4);
+                            let mv =
+                                _mm256_set_epi64x(m3 as i64, m2 as i64, m1 as i64, m0 as i64);
+                            let biased = if prev_alpha_sign < 0 {
+                                _mm256_sub_epi64(c10_alpha_biased_v, mv)
+                            } else {
+                                _mm256_add_epi64(c10_alpha_biased_v, mv)
+                            };
+                            let vf = _mm256_sub_pd(_mm256_castsi256_pd(biased), magic_f);
+                            let out = if prev_q < 0 {
+                                _mm256_div_pd(vf, c10_scale_v)
+                            } else if prev_q > 0 {
+                                _mm256_mul_pd(vf, c10_scale_v)
+                            } else {
+                                vf
+                            };
+                            // SAFETY: `idx + 4 <= n == dst.len()` checked above.
+                            unsafe {
+                                _mm256_storeu_pd(dst.as_mut_ptr().add(idx), out);
+                            }
+                            idx += 4;
+                            continue;
+                        }
                     }
                 } else {
-                    for &vi in &v_ints[..k] {
-                        let val = vi as f64;
+                    let mut mags = [0i64; 4];
+                    let mut k = 0usize;
+                    let mut cur_peek = peek;
+                    let sh = 64 - c10_width;
+                    while k < 4 {
+                        if (cur_peek as i64) >= 0 || (cur_peek & 0x4000_0000_0000_0000) != 0 {
+                            break;
+                        }
+                        if inp.acc_bits() < c10_total_bits {
+                            return Err(cold_eof());
+                        }
+                        inp.consume_buffered(c10_total_bits);
+                        let mag = (cur_peek << 2) >> sh;
+                        if mag >= c10_limit {
+                            return Err(cold_corrupted_or_eof(
+                                inp,
+                                "DeXOR suffix exceeds 10^delta",
+                            ));
+                        }
+                        mags[k] = mag as i64;
+                        k += 1;
+                        if k < 4 {
+                            cur_peek = inp.peek_u64(c10_need_bits);
+                        }
+                    }
+
+                    if k == 4 {
+                        let mv = _mm256_set_epi64x(mags[3], mags[2], mags[1], mags[0]);
+                        let biased = if prev_alpha_sign < 0 {
+                            _mm256_sub_epi64(c10_alpha_biased_v, mv)
+                        } else {
+                            _mm256_add_epi64(c10_alpha_biased_v, mv)
+                        };
+                        let vf = _mm256_sub_pd(_mm256_castsi256_pd(biased), magic_f);
+                        let out = if prev_q < 0 {
+                            _mm256_div_pd(vf, c10_scale_v)
+                        } else if prev_q > 0 {
+                            _mm256_mul_pd(vf, c10_scale_v)
+                        } else {
+                            vf
+                        };
+                        // SAFETY: `idx + 4 <= n == dst.len()` checked above.
+                        unsafe {
+                            _mm256_storeu_pd(dst.as_mut_ptr().add(idx), out);
+                        }
+                        idx += 4;
+                        continue;
+                    }
+
+                    for &mag in &mags[..k] {
+                        let vi = if prev_alpha_sign < 0 {
+                            prev_alpha_scaled - mag
+                        } else {
+                            prev_alpha_scaled + mag
+                        };
+                        let val = if prev_q < 0 {
+                            (vi as f64) / c10_scale
+                        } else if prev_q > 0 {
+                            (vi as f64) * c10_scale
+                        } else {
+                            vi as f64
+                        };
                         dst[idx] = val;
-                        last_val = val;
                         idx += 1;
                     }
+                    continue;
                 }
-                continue;
             }
 
             // Single-lane Case 10 (tail < 4 samples, delta == 0, or alpha_sign == 0).
-            inp.consume(c10_total_bits)?;
+            if inp.acc_bits() < c10_total_bits {
+                return Err(cold_eof());
+            }
+            inp.consume_buffered(c10_total_bits);
             let beta = if prev_delta == 0 {
                 0i64
             } else if prev_alpha_sign == 0 {
                 let neg = ((peek >> 61) & 1) != 0;
                 let mag = (peek << 3) >> (64 - c10_width);
                 if mag >= c10_limit {
-                    return Err(SeriesError::CorruptedStream(
+                    return Err(cold_corrupted_or_eof(
+                        inp,
                         "DeXOR suffix exceeds 10^delta",
                     ));
                 }
@@ -1200,7 +1382,8 @@ unsafe fn decode_f64_block_avx2(
             } else {
                 let mag = (peek << 2) >> (64 - c10_width);
                 if mag >= c10_limit {
-                    return Err(SeriesError::CorruptedStream(
+                    return Err(cold_corrupted_or_eof(
+                        inp,
                         "DeXOR suffix exceeds 10^delta",
                     ));
                 }
@@ -1211,8 +1394,8 @@ unsafe fn decode_f64_block_avx2(
                 }
             };
             let v_int = prev_alpha_scaled + beta;
-            if v_int.unsigned_abs() >= (F64_MAX_EXACT_INT as u64) {
-                return Err(SeriesError::CorruptedStream("DeXOR mantissa out of range"));
+            if !c10_always_in_range && v_int.unsigned_abs() >= (F64_MAX_EXACT_INT as u64) {
+                return Err(cold_corrupted_or_eof(inp, "DeXOR mantissa out of range"));
             }
             let val = if prev_q < 0 {
                 (v_int as f64) / c10_scale
@@ -1222,43 +1405,79 @@ unsafe fn decode_f64_block_avx2(
                 v_int as f64
             };
             dst[idx] = val;
-            last_val = val;
             idx += 1;
             continue;
         }
 
         // Cold transition cases (110 / 1110 / 1111): materialize prev_bits lazily.
-        let prev_bits = last_val.to_bits();
+        let prev_bits = dst[idx - 1].to_bits();
         let ones = (!peek).leading_zeros();
 
         if ones == 2 {
-            inp.consume(7)?;
+            if inp.acc_bits() < 7 {
+                return Err(cold_eof());
+            }
             let delta = ((peek >> 57) & 0xF) as u8;
             if delta > MAX_DELTA_F64 {
-                return Err(SeriesError::CorruptedStream("invalid DeXOR F64 delta"));
+                return Err(cold_corrupted_or_eof_after(
+                    inp,
+                    7,
+                    "invalid DeXOR F64 delta",
+                ));
             }
             let (alpha_sign, alpha_scaled) = compute_alpha_pair_f64(prev_bits, prev_q, delta);
-            let beta = read_suffix_fast(alpha_sign, delta, inp)?;
-            let v_int = alpha_scaled
-                .checked_add(beta)
-                .ok_or(SeriesError::CorruptedStream("DeXOR mantissa overflow"))?;
+            let width = L_BAR[delta as usize];
+            let limit = POW10_I64[delta as usize] as u64;
+            let beta = if delta == 0 {
+                inp.consume_buffered(7);
+                0i64
+            } else {
+                let need_suffix = if alpha_sign == 0 { width + 1 } else { width };
+                let total = 7 + need_suffix;
+                if total <= 57 && inp.acc_bits() >= total {
+                    inp.consume_buffered(total);
+                    let (neg, mag) = if alpha_sign == 0 {
+                        (((peek >> 56) & 1) != 0, (peek << 8) >> (64 - width))
+                    } else {
+                        (alpha_sign < 0, (peek << 7) >> (64 - width))
+                    };
+                    if mag >= limit {
+                        return Err(cold_corrupted_or_eof(
+                            inp,
+                            "DeXOR suffix exceeds 10^delta",
+                        ));
+                    }
+                    if neg { -(mag as i64) } else { mag as i64 }
+                } else {
+                    inp.consume(7)?;
+                    read_suffix_fast(alpha_sign, delta, inp)?
+                }
+            };
+            let Some(v_int) = alpha_scaled.checked_add(beta) else {
+                return Err(cold_corrupted_or_eof(inp, "DeXOR mantissa overflow"));
+            };
             if v_int.unsigned_abs() >= (F64_MAX_EXACT_INT as u64) {
-                return Err(SeriesError::CorruptedStream("DeXOR mantissa out of range"));
+                return Err(cold_corrupted_or_eof(inp, "DeXOR mantissa out of range"));
             }
             prev_delta = delta;
             prev_alpha_sign = alpha_sign;
             prev_alpha_scaled = alpha_scaled;
             alpha_valid = true;
-            c10_width = L_BAR[delta as usize];
+            c10_width = width;
             c10_total_bits = if delta == 0 {
                 2
             } else if alpha_sign == 0 {
-                c10_width + 3
+                width + 3
             } else {
-                c10_width + 2
+                width + 2
             };
+            c10_total_x4 = c10_total_bits.saturating_mul(4);
             c10_need_bits = c10_total_bits.max(13);
-            c10_limit = POW10_I64[delta as usize] as u64;
+            c10_limit = limit;
+            let max_abs_vi = alpha_scaled.unsigned_abs().saturating_add(limit - 1);
+            c10_fits_magic = max_abs_vi < (MAGIC_BIAS_LIMIT_I64 as u64);
+            c10_always_in_range = max_abs_vi < (F64_MAX_EXACT_INT as u64);
+            c10_alpha_biased_v = _mm256_set1_epi64x(alpha_scaled.wrapping_add(MAGIC_BIAS_I64));
 
             let val = if prev_q < 0 {
                 (v_int as f64) / c10_scale
@@ -1268,42 +1487,82 @@ unsafe fn decode_f64_block_avx2(
                 v_int as f64
             };
             dst[idx] = val;
-            last_val = val;
             idx += 1;
         } else if ones == 3 {
-            inp.consume(13)?;
+            if inp.acc_bits() < 13 {
+                return Err(cold_eof());
+            }
             let q_enc = ((peek >> 55) & 0x1F) as i8;
             let q = q_enc - Q_BIAS;
             if !(Q_MIN..=Q_MAX).contains(&q) {
-                return Err(SeriesError::CorruptedStream("invalid DeXOR tail q"));
+                return Err(cold_corrupted_or_eof_after(
+                    inp,
+                    13,
+                    "invalid DeXOR tail q",
+                ));
             }
             let delta = ((peek >> 51) & 0xF) as u8;
             if delta > MAX_DELTA_F64 {
-                return Err(SeriesError::CorruptedStream("invalid DeXOR F64 delta"));
+                return Err(cold_corrupted_or_eof_after(
+                    inp,
+                    13,
+                    "invalid DeXOR F64 delta",
+                ));
             }
             let (alpha_sign, alpha_scaled) = compute_alpha_pair_f64(prev_bits, q, delta);
-            let beta = read_suffix_fast(alpha_sign, delta, inp)?;
-            let v_int = alpha_scaled
-                .checked_add(beta)
-                .ok_or(SeriesError::CorruptedStream("DeXOR mantissa overflow"))?;
+            let width = L_BAR[delta as usize];
+            let limit = POW10_I64[delta as usize] as u64;
+            let beta = if delta == 0 {
+                inp.consume_buffered(13);
+                0i64
+            } else {
+                let need_suffix = if alpha_sign == 0 { width + 1 } else { width };
+                let total = 13 + need_suffix;
+                if total <= 57 && inp.acc_bits() >= total {
+                    inp.consume_buffered(total);
+                    let (neg, mag) = if alpha_sign == 0 {
+                        (((peek >> 50) & 1) != 0, (peek << 14) >> (64 - width))
+                    } else {
+                        (alpha_sign < 0, (peek << 13) >> (64 - width))
+                    };
+                    if mag >= limit {
+                        return Err(cold_corrupted_or_eof(
+                            inp,
+                            "DeXOR suffix exceeds 10^delta",
+                        ));
+                    }
+                    if neg { -(mag as i64) } else { mag as i64 }
+                } else {
+                    inp.consume(13)?;
+                    read_suffix_fast(alpha_sign, delta, inp)?
+                }
+            };
+            let Some(v_int) = alpha_scaled.checked_add(beta) else {
+                return Err(cold_corrupted_or_eof(inp, "DeXOR mantissa overflow"));
+            };
             if v_int.unsigned_abs() >= (F64_MAX_EXACT_INT as u64) {
-                return Err(SeriesError::CorruptedStream("DeXOR mantissa out of range"));
+                return Err(cold_corrupted_or_eof(inp, "DeXOR mantissa out of range"));
             }
             prev_q = q;
             prev_delta = delta;
             prev_alpha_sign = alpha_sign;
             prev_alpha_scaled = alpha_scaled;
             alpha_valid = true;
-            c10_width = L_BAR[delta as usize];
+            c10_width = width;
             c10_total_bits = if delta == 0 {
                 2
             } else if alpha_sign == 0 {
-                c10_width + 3
+                width + 3
             } else {
-                c10_width + 2
+                width + 2
             };
+            c10_total_x4 = c10_total_bits.saturating_mul(4);
             c10_need_bits = c10_total_bits.max(13);
-            c10_limit = POW10_I64[delta as usize] as u64;
+            c10_limit = limit;
+            let max_abs_vi = alpha_scaled.unsigned_abs().saturating_add(limit - 1);
+            c10_fits_magic = max_abs_vi < (MAGIC_BIAS_LIMIT_I64 as u64);
+            c10_always_in_range = max_abs_vi < (F64_MAX_EXACT_INT as u64);
+            c10_alpha_biased_v = _mm256_set1_epi64x(alpha_scaled.wrapping_add(MAGIC_BIAS_I64));
             c10_scale = POW10_F64[q.unsigned_abs() as usize];
             c10_scale_v = _mm256_set1_pd(c10_scale);
 
@@ -1315,7 +1574,6 @@ unsafe fn decode_f64_block_avx2(
                 v_int as f64
             };
             dst[idx] = val;
-            last_val = val;
             idx += 1;
         } else {
             inp.consume(4)?;
@@ -1334,9 +1592,7 @@ unsafe fn decode_f64_block_avx2(
                 let prev_exp = ((prev_bits >> 52) & 0x7FF) as i32;
                 let new_exp = prev_exp + es;
                 if !(0..=2047).contains(&new_exp) {
-                    return Err(SeriesError::CorruptedStream(
-                        "DeXOR exception exponent out of range",
-                    ));
+                    return Err(cold_corrupted("DeXOR exception exponent out of range"));
                 }
                 let sign_and_frac = inp.read_bits(53)?;
                 let sign = sign_and_frac >> 52;
@@ -1354,8 +1610,7 @@ unsafe fn decode_f64_block_avx2(
             };
             alpha_valid = false;
             c10_need_bits = 13;
-            last_val = f64::from_bits(v_bits);
-            dst[idx] = last_val;
+            dst[idx] = f64::from_bits(v_bits);
             idx += 1;
         }
     }
@@ -1365,10 +1620,10 @@ unsafe fn decode_f64_block_avx2(
 
 #[cfg(all(feature = "alloc", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-unsafe fn encode_f64_block_avx2<W: BitWriter>(
+unsafe fn encode_f64_block_avx2(
     state: &mut DeXorValueStateF64,
     slice: &[f64],
-    out: &mut W,
+    out: &mut VecBitWriter,
 ) -> Result<(), SeriesError> {
     use core::arch::x86_64::{
         _mm256_add_pd, _mm256_and_pd, _mm256_castpd_si256, _mm256_castsi256_pd, _mm256_cmp_pd,
@@ -1390,23 +1645,24 @@ unsafe fn encode_f64_block_avx2<W: BitWriter>(
     let mut v_ints = [0i64; 4];
 
     while i + 4 <= n {
+        let chunk = &slice[i..i + 4];
         // Bypass AVX2 decimal pre-conversion immediately during sustained high-precision
         // exception runs so `high_precision_dp16` incurs zero float-scaling overhead.
         if state.ex_run() >= EX_BYPASS_THRESHOLD {
-            for &v in &slice[i..i + 4] {
+            for &v in chunk {
                 state.encode_next(v, out)?;
             }
             i += 4;
             continue;
         }
 
-        // SAFETY: `i + 4 <= n == slice.len()` guarantees 4 valid `f64` elements.
-        let v = unsafe { _mm256_loadu_pd(slice.as_ptr().add(i)) };
+        // SAFETY: `chunk.len() == 4` guarantees 4 valid `f64` elements.
+        let v = unsafe { _mm256_loadu_pd(chunk.as_ptr()) };
         let prev_v = _mm256_set1_epi64x(state.prev_bits() as i64);
         let eq_prev = _mm256_cmpeq_epi64(_mm256_castpd_si256(v), prev_v);
         if _mm256_movemask_pd(_mm256_castsi256_pd(eq_prev)) == 0xF {
             // All 4 consecutive samples are exact IEEE-754 repeats of prev_bits!
-            out.write_bits(0, 4)?;
+            out.write_bits_masked(0, 4);
             i += 4;
             continue;
         }
@@ -1444,10 +1700,10 @@ unsafe fn encode_f64_block_avx2<W: BitWriter>(
         }
         let valid_mask = _mm256_movemask_pd(ok) as u8;
 
-        for (k, &vi_k) in v_ints.iter().enumerate() {
-            let val = slice[i + k];
+        for k in 0..4 {
+            let val = chunk[k];
             if state.prev_q() == q_batch && ((valid_mask >> k) & 1) != 0 {
-                state.encode_next_precomputed(val, vi_k, out)?;
+                state.encode_next_precomputed(val, v_ints[k], out)?;
             } else {
                 state.encode_next(val, out)?;
             }

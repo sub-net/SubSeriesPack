@@ -13,7 +13,7 @@ use crate::dexor::{
     DeXorValueStateF64,
 };
 use crate::error::SeriesError;
-use crate::timestamp::{decode_dod_slice_fast, TimestampEncoder};
+use crate::timestamp::{decode_dod_slice_fast, encode_dod};
 use crate::wire::{
     BlockIndexEntry, BlockMeta, SspHeader, ValueType, CODEC_BINARY_XOR, CODEC_DEXOR,
     FLAG_ADAPTIVE_XOR, FLAG_HAS_FOOTER_INDEX, FLAG_MULTI_CHANNEL, MAX_BLOCK_SAMPLES, MAX_CHANNELS,
@@ -547,9 +547,30 @@ fn encode_timestamps_into(
 
     bit_scratch.clear();
     if ts.len() > 2 {
-        let mut ts_enc = TimestampEncoder::from_block_header(t0, dt0, 2);
+        let mut prev_ts = t0.wrapping_add(dt0);
+        let mut prev_delta = dt0;
+        let mut zero_run = 0u8;
         for &t in &ts[2..] {
-            ts_enc.push_block_next(t, bit_scratch)?;
+            let delta = t.wrapping_sub(prev_ts);
+            let dod = delta.wrapping_sub(prev_delta);
+            prev_ts = t;
+            prev_delta = delta;
+            if dod == 0 {
+                zero_run += 1;
+                if zero_run == 64 {
+                    bit_scratch.write_bits_masked(0, 64);
+                    zero_run = 0;
+                }
+            } else {
+                if zero_run > 0 {
+                    bit_scratch.write_bits_masked(0, zero_run);
+                    zero_run = 0;
+                }
+                encode_dod(dod, bit_scratch)?;
+            }
+        }
+        if zero_run > 0 {
+            bit_scratch.write_bits_masked(0, zero_run);
         }
         bit_scratch.flush()?;
     }
@@ -2325,11 +2346,8 @@ impl<'a> SspArchive<'a> {
             return Ok(());
         }
 
-        let indices = self.overlapping_block_indices(t_start_ms, t_end_ms);
-        let est: u64 = indices
-            .iter()
-            .map(|&i| self.blocks[i].sample_count as u64)
-            .sum();
+        let selection = self.select_overlapping_blocks(t_start_ms, t_end_ms);
+        let est = selection.total_samples(&self.blocks);
         let cap = self.safe_sample_cap(est);
         if out.timestamps.capacity() < cap {
             out.timestamps.reserve(cap);
@@ -2344,7 +2362,7 @@ impl<'a> SspArchive<'a> {
         let mut tmp_ch: Vec<Vec<f64>> = Vec::new();
 
         let has_adaptive_xor = self.has_adaptive_xor();
-        for idx in indices {
+        for idx in selection.iter() {
             let entry = &self.blocks[idx];
             let block_bytes = self.verified_block_slice(idx)?;
             if entry.t_first_ms >= t_start_ms && entry.t_last_ms <= t_end_ms {
@@ -2371,14 +2389,14 @@ impl<'a> SspArchive<'a> {
                     &mut tmp_ts,
                     &mut tmp_ch,
                 )?;
-                for (i, &t) in tmp_ts.iter().enumerate() {
-                    if t >= t_start_ms && t <= t_end_ms {
-                        out.timestamps.push(t);
-                        for c in 0..ch_count {
-                            out.channels[c].push(tmp_ch[c][i]);
-                        }
-                    }
-                }
+                append_filtered_rows(
+                    &tmp_ts,
+                    &tmp_ch,
+                    t_start_ms,
+                    t_end_ms,
+                    &mut out.timestamps,
+                    &mut out.channels,
+                );
             }
         }
 
@@ -2473,14 +2491,14 @@ impl<'a> SspArchive<'a> {
                                 &mut tmp_ts,
                                 &mut tmp_ch,
                             )?;
-                            for (i, &tv) in tmp_ts.iter().enumerate() {
-                                if tv >= t_start_ms && tv <= t_end_ms {
-                                    ts.push(tv);
-                                    for c in 0..ch_count {
-                                        chs[c].push(tmp_ch[c][i]);
-                                    }
-                                }
-                            }
+                            append_filtered_rows(
+                                &tmp_ts,
+                                &tmp_ch,
+                                t_start_ms,
+                                t_end_ms,
+                                &mut ts,
+                                &mut chs,
+                            );
                         }
                     }
                     Ok(DecodedSeriesF64 {
@@ -2537,11 +2555,8 @@ impl<'a> SspArchive<'a> {
             });
         }
 
-        let indices = self.overlapping_block_indices(t_start_ms, t_end_ms);
-        let est: u64 = indices
-            .iter()
-            .map(|&i| self.blocks[i].sample_count as u64)
-            .sum();
+        let selection = self.select_overlapping_blocks(t_start_ms, t_end_ms);
+        let est = selection.total_samples(&self.blocks);
         let cap = self.safe_sample_cap(est);
         let mut timestamps = Vec::with_capacity(cap);
         let mut channels: Vec<Vec<f32>> = (0..ch_count).map(|_| Vec::with_capacity(cap)).collect();
@@ -2549,7 +2564,7 @@ impl<'a> SspArchive<'a> {
         let mut tmp_ch: Vec<Vec<f32>> = Vec::new();
 
         let has_adaptive_xor = self.has_adaptive_xor();
-        for idx in indices {
+        for idx in selection.iter() {
             let entry = &self.blocks[idx];
             let block_bytes = self.verified_block_slice(idx)?;
             if entry.t_first_ms >= t_start_ms && entry.t_last_ms <= t_end_ms {
@@ -2576,14 +2591,14 @@ impl<'a> SspArchive<'a> {
                     &mut tmp_ts,
                     &mut tmp_ch,
                 )?;
-                for (i, &t) in tmp_ts.iter().enumerate() {
-                    if t >= t_start_ms && t <= t_end_ms {
-                        timestamps.push(t);
-                        for c in 0..ch_count {
-                            channels[c].push(tmp_ch[c][i]);
-                        }
-                    }
-                }
+                append_filtered_rows(
+                    &tmp_ts,
+                    &tmp_ch,
+                    t_start_ms,
+                    t_end_ms,
+                    &mut timestamps,
+                    &mut channels,
+                );
             }
         }
 
@@ -2608,11 +2623,8 @@ impl<'a> SspArchive<'a> {
             return Ok((Vec::new(), Vec::new()));
         }
 
-        let indices = self.overlapping_block_indices(t_start_ms, t_end_ms);
-        let est: u64 = indices
-            .iter()
-            .map(|&i| self.blocks[i].sample_count as u64)
-            .sum();
+        let selection = self.select_overlapping_blocks(t_start_ms, t_end_ms);
+        let est = selection.total_samples(&self.blocks);
         let cap = self.safe_sample_cap(est);
         let mut timestamps = Vec::with_capacity(cap);
         let mut values = Vec::with_capacity(cap);
@@ -2620,7 +2632,7 @@ impl<'a> SspArchive<'a> {
         let mut tmp_vals = Vec::new();
 
         let has_adaptive_xor = self.has_adaptive_xor();
-        for idx in indices {
+        for idx in selection.iter() {
             let entry = &self.blocks[idx];
             let block_bytes = self.verified_block_slice(idx)?;
             if entry.t_first_ms >= t_start_ms && entry.t_last_ms <= t_end_ms {
@@ -2645,12 +2657,14 @@ impl<'a> SspArchive<'a> {
                     &mut tmp_ts,
                     &mut tmp_vals,
                 )?;
-                for (&t, &v) in tmp_ts.iter().zip(tmp_vals.iter()) {
-                    if t >= t_start_ms && t <= t_end_ms {
-                        timestamps.push(t);
-                        values.push(v);
-                    }
-                }
+                append_filtered_single(
+                    &tmp_ts,
+                    &tmp_vals,
+                    t_start_ms,
+                    t_end_ms,
+                    &mut timestamps,
+                    &mut values,
+                );
             }
         }
         Ok((timestamps, values))
@@ -2675,16 +2689,16 @@ impl<'a> SspArchive<'a> {
             return Ok(Vec::new());
         }
 
-        let indices = self.overlapping_block_indices(t_start_ms, t_end_ms);
-        if indices.is_empty() {
+        let selection = self.select_overlapping_blocks(t_start_ms, t_end_ms);
+        if selection.is_empty() {
             return Ok(Vec::new());
         }
 
-        let mut raw_bins = Vec::with_capacity(indices.len());
+        let mut raw_bins = Vec::with_capacity(selection.len());
         let mut tmp_ts = Vec::new();
         let mut tmp_vals = Vec::new();
 
-        for idx in indices {
+        for idx in selection.iter() {
             let entry = &self.blocks[idx];
             if entry.t_first_ms >= t_start_ms && entry.t_last_ms <= t_end_ms {
                 let (v_min, v_max) = self
@@ -2776,19 +2790,15 @@ impl<'a> SspArchive<'a> {
         Ok(merged)
     }
 
-    fn overlapping_block_indices(&self, t_start_ms: i64, t_end_ms: i64) -> Vec<usize> {
+    #[inline]
+    fn select_overlapping_blocks(&self, t_start_ms: i64, t_end_ms: i64) -> BlockSelection {
         if self.monotonic {
             let first = self
                 .blocks
                 .partition_point(|entry| entry.t_last_ms < t_start_ms);
-            let mut out = Vec::new();
-            for (idx, entry) in self.blocks.iter().enumerate().skip(first) {
-                if entry.t_first_ms > t_end_ms {
-                    break;
-                }
-                out.push(idx);
-            }
-            out
+            let tail = &self.blocks[first..];
+            let count = tail.partition_point(|entry| entry.t_first_ms <= t_end_ms);
+            BlockSelection::Range(first..(first + count))
         } else {
             let mut out = Vec::new();
             for (idx, entry) in self.blocks.iter().enumerate() {
@@ -2796,7 +2806,15 @@ impl<'a> SspArchive<'a> {
                     out.push(idx);
                 }
             }
-            out
+            BlockSelection::Indices(out)
+        }
+    }
+
+    #[cfg(feature = "parallel")]
+    fn overlapping_block_indices(&self, t_start_ms: i64, t_end_ms: i64) -> Vec<usize> {
+        match self.select_overlapping_blocks(t_start_ms, t_end_ms) {
+            BlockSelection::Range(r) => r.collect(),
+            BlockSelection::Indices(v) => v,
         }
     }
 
@@ -2817,6 +2835,121 @@ impl<'a> SspArchive<'a> {
             });
         }
         Ok(slice)
+    }
+}
+
+/// Zero-allocation block index selection for monotonic archives, falling back to `Vec<usize>`
+/// for out-of-order archives.
+enum BlockSelection {
+    Range(core::ops::Range<usize>),
+    Indices(Vec<usize>),
+}
+
+enum BlockSelectionIter<'a> {
+    Range(core::ops::Range<usize>),
+    Indices(core::slice::Iter<'a, usize>),
+}
+
+impl Iterator for BlockSelectionIter<'_> {
+    type Item = usize;
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<usize> {
+        match self {
+            Self::Range(r) => r.next(),
+            Self::Indices(it) => it.next().copied(),
+        }
+    }
+}
+
+impl BlockSelection {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Range(r) => r.len(),
+            Self::Indices(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    fn iter(&self) -> BlockSelectionIter<'_> {
+        match self {
+            Self::Range(r) => BlockSelectionIter::Range(r.clone()),
+            Self::Indices(v) => BlockSelectionIter::Indices(v.iter()),
+        }
+    }
+
+    #[inline]
+    fn total_samples(&self, blocks: &[BlockMeta]) -> u64 {
+        match self {
+            Self::Range(r) => blocks[r.clone()]
+                .iter()
+                .map(|b| b.sample_count as u64)
+                .sum(),
+            Self::Indices(v) => v.iter().map(|&i| blocks[i].sample_count as u64).sum(),
+        }
+    }
+}
+
+/// Copies contiguous in-range `[t_start_ms, t_end_ms]` spans from a boundary block using bulk
+/// `extend_from_slice` (1 copy per channel on monotonic blocks, exact on out-of-order blocks).
+#[inline]
+fn append_filtered_rows<T: Copy>(
+    tmp_ts: &[i64],
+    tmp_ch: &[Vec<T>],
+    t_start_ms: i64,
+    t_end_ms: i64,
+    out_ts: &mut Vec<i64>,
+    out_ch: &mut [Vec<T>],
+) {
+    let n = tmp_ts.len();
+    let mut i = 0usize;
+    while i < n {
+        while i < n && (tmp_ts[i] < t_start_ms || tmp_ts[i] > t_end_ms) {
+            i += 1;
+        }
+        let start = i;
+        while i < n && tmp_ts[i] >= t_start_ms && tmp_ts[i] <= t_end_ms {
+            i += 1;
+        }
+        if start < i {
+            out_ts.extend_from_slice(&tmp_ts[start..i]);
+            for (dst, src) in out_ch.iter_mut().zip(tmp_ch.iter()) {
+                dst.extend_from_slice(&src[start..i]);
+            }
+        }
+    }
+}
+
+/// Single-channel counterpart of [`append_filtered_rows`].
+#[inline]
+fn append_filtered_single(
+    tmp_ts: &[i64],
+    tmp_vals: &[f64],
+    t_start_ms: i64,
+    t_end_ms: i64,
+    out_ts: &mut Vec<i64>,
+    out_vals: &mut Vec<f64>,
+) {
+    let n = tmp_ts.len();
+    let mut i = 0usize;
+    while i < n {
+        while i < n && (tmp_ts[i] < t_start_ms || tmp_ts[i] > t_end_ms) {
+            i += 1;
+        }
+        let start = i;
+        while i < n && tmp_ts[i] >= t_start_ms && tmp_ts[i] <= t_end_ms {
+            i += 1;
+        }
+        if start < i {
+            out_ts.extend_from_slice(&tmp_ts[start..i]);
+            out_vals.extend_from_slice(&tmp_vals[start..i]);
+        }
     }
 }
 
