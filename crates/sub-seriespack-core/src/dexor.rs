@@ -1717,7 +1717,7 @@ pub fn decode_binary_xor_f64_into_slice(
 
     let mut idx = 1usize;
     while idx < n {
-        let peek = inp.peek_u64(14);
+        let peek = inp.peek_u64(56);
         // Fast burst path for consecutive `0` bits (exact bit repeats).
         if (peek as i64) >= 0 {
             let avail = (inp.acc_bits() as usize).min(inp.bits_remaining() as usize);
@@ -1742,12 +1742,20 @@ pub fn decode_binary_xor_f64_into_slice(
                     "Binary-XOR reuse without prior window",
                 ));
             }
-            inp.consume(2)?;
-            let meaningful = inp.read_bits(prev_len)?;
+            let total = 2u8.wrapping_add(prev_len);
+            let meaningful = if prev_len <= 54 && inp.acc_bits() >= total {
+                inp.consume_buffered(total);
+                (peek << 2) >> (64 - prev_len)
+            } else {
+                inp.consume(2)?;
+                inp.read_bits(prev_len)?
+            };
             prev_bits ^= meaningful << prev_trail;
         } else {
             // Case 11: 6-bit lead + 6-bit (meaningful_len - 1) + meaningful bits.
-            inp.consume(14)?;
+            if inp.acc_bits() < 14 {
+                return Err(SeriesError::UnexpectedEof);
+            }
             let lead = ((peek >> 56) & 0x3F) as u8;
             let meaningful_len = (((peek >> 50) & 0x3F) as u8) + 1;
             if (lead as u16) + (meaningful_len as u16) > 64 {
@@ -1756,7 +1764,14 @@ pub fn decode_binary_xor_f64_into_slice(
                 ));
             }
             let trail = 64 - lead - meaningful_len;
-            let meaningful = inp.read_bits(meaningful_len)?;
+            let total = 14u8 + meaningful_len;
+            let meaningful = if meaningful_len <= 42 && inp.acc_bits() >= total {
+                inp.consume_buffered(total);
+                (peek << 14) >> (64 - meaningful_len)
+            } else {
+                inp.consume(14)?;
+                inp.read_bits(meaningful_len)?
+            };
             prev_lead = lead;
             prev_trail = trail;
             prev_len = meaningful_len;

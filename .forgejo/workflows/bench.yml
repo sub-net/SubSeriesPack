@@ -18,21 +18,40 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build release CLI (SIMD)
+      - name: Build release CLI (SIMD + x86-64-v3 + PGO)
         run: |
           set -euo pipefail
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
-          rustc --version
+          rustc -vV
           cargo --version
           if command -v lscpu >/dev/null 2>&1; then
             lscpu | awk '/^Model name:|^Flags:/ { print }'
           elif [[ -r /proc/cpuinfo ]]; then
             awk -F: '/^(model name|flags)[[:space:]]*:/ { print; if (++n >= 2) exit }' /proc/cpuinfo
           fi
-          export CARGO_TARGET_DIR="${RUNNER_TEMP:-/tmp}/subseriespack-bench-target"
-          rm -rf "${CARGO_TARGET_DIR}"
-          mkdir -p "${CARGO_TARGET_DIR}"
-          cargo build --locked --release -p sub-seriespack-cli --bin sub-seriespack
+          host_triple="$(rustc -vV | awk '/^host:/ { print $2 }')"
+          sysroot="$(rustc --print sysroot)"
+          llvm_profdata="${sysroot}/lib/rustlib/${host_triple}/bin/llvm-profdata"
+          if [[ ! -x "${llvm_profdata}" ]]; then
+            flock "${RUSTUP_HOME:-$HOME/.rustup}/.llvm-tools.lock" \
+              bash -c 'test -x "$1" || rustup component add llvm-tools' _ "${llvm_profdata}"
+          fi
+          test -x "${llvm_profdata}"
+
+          root="${RUNNER_TEMP:-/tmp}/subseriespack-bench-target"
+          rm -rf "${root}"
+          mkdir -p "${root}/pgo" "${root}/release"
+
+          CARGO_TARGET_DIR="${root}/pgo-gen" \
+            RUSTFLAGS="-C target-cpu=x86-64-v3 -C profile-generate=${root}/pgo" \
+            cargo build --locked --profile release-pgo -p sub-seriespack-cli --bin sub-seriespack
+          "${root}/pgo-gen/release-pgo/sub-seriespack" measure --suite >/dev/null
+          "${llvm_profdata}" merge -o "${root}/pgo/merged.profdata" "${root}/pgo"
+
+          CARGO_TARGET_DIR="${root}/pgo-use" \
+            RUSTFLAGS="-C target-cpu=x86-64-v3 -C profile-use=${root}/pgo/merged.profdata" \
+            cargo build --locked --profile release-pgo -p sub-seriespack-cli --bin sub-seriespack
+          cp "${root}/pgo-use/release-pgo/sub-seriespack" "${root}/release/sub-seriespack"
 
       - name: Run Section 5.2 gate check and 4-profile stress suite
         run: |
