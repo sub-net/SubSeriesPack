@@ -1,7 +1,7 @@
 /*
  * SubSeriesPack C99 API
  * Copyright (c) 2026 Sub-Net e.U. and SubSeriesPack contributors
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: LicenseRef-MITNC-1.1
  */
 
 #ifndef SUB_SERIESPACK_H
