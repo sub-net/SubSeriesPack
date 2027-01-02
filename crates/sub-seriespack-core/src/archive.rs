@@ -1723,7 +1723,13 @@ impl<'a> SspArchive<'a> {
             let rem_bytes = (entry.byte_len as u64) - min_block_bytes;
             let min_ts_bytes = n_u64.saturating_sub(2).div_ceil(8);
             let min_ch_bytes = if has_bounded_alert {
-                0u64
+                if n_u64 >= 2 {
+                    (header.channel_count as u64)
+                        .checked_mul(21u64.min((n_u64 - 1).div_ceil(8)))
+                        .ok_or(SeriesError::Overflow)?
+                } else {
+                    0u64
+                }
             } else {
                 (header.channel_count as u64)
                     .checked_mul((n_u64 - 1).div_ceil(8))
@@ -2246,21 +2252,35 @@ impl<'a> SspArchive<'a> {
 
         if self.header.total_samples <= max_from_wire {
             if let Ok(total) = usize::try_from(self.header.total_samples) {
-                if out.timestamps.capacity() == 0 {
-                    out.timestamps = vec![0i64; total];
-                } else {
-                    out.timestamps.resize(total, 0);
+                const EAGER_VERIFY_ELEMS: usize = 4 * 1024 * 1024;
+                if total
+                    .checked_mul(ch_count)
+                    .is_none_or(|elems| elems > EAGER_VERIFY_ELEMS)
+                {
+                    self.verify()?;
                 }
+                if out.timestamps.capacity() < total {
+                    out.timestamps.clear();
+                    out.timestamps
+                        .try_reserve_exact(total)
+                        .map_err(|_| SeriesError::Overflow)?;
+                }
+                out.timestamps.resize(total, 0);
                 out.channels.truncate(ch_count);
                 while out.channels.len() < ch_count {
-                    out.channels.push(vec![0.0f64; total]);
+                    let mut v = Vec::new();
+                    v.try_reserve_exact(total)
+                        .map_err(|_| SeriesError::Overflow)?;
+                    v.resize(total, 0.0f64);
+                    out.channels.push(v);
                 }
                 for ch in &mut out.channels {
-                    if ch.capacity() == 0 {
-                        *ch = vec![0.0f64; total];
-                    } else {
-                        ch.resize(total, 0.0);
+                    if ch.capacity() < total {
+                        ch.clear();
+                        ch.try_reserve_exact(total)
+                            .map_err(|_| SeriesError::Overflow)?;
                     }
+                    ch.resize(total, 0.0);
                 }
 
                 let has_adaptive_xor = self.has_adaptive_xor();
@@ -2366,24 +2386,35 @@ impl<'a> SspArchive<'a> {
         }
 
         let ch_count = self.header.channel_count as usize;
-        // Fresh zero-capacity vectors use `vec![0; total]` (`calloc` lazy zero pages faulted in
-        // parallel by workers), while pre-allocated caller buffers reuse existing pages via
-        // `resize` (a zero-cost no-op when lengths already match).
-        if out.timestamps.capacity() == 0 {
-            out.timestamps = vec![0i64; total];
-        } else {
-            out.timestamps.resize(total, 0);
+        const EAGER_VERIFY_ELEMS: usize = 4 * 1024 * 1024;
+        if total
+            .checked_mul(ch_count)
+            .is_none_or(|elems| elems > EAGER_VERIFY_ELEMS)
+        {
+            self.verify()?;
         }
+        if out.timestamps.capacity() < total {
+            out.timestamps.clear();
+            out.timestamps
+                .try_reserve_exact(total)
+                .map_err(|_| SeriesError::Overflow)?;
+        }
+        out.timestamps.resize(total, 0);
         out.channels.truncate(ch_count);
         while out.channels.len() < ch_count {
-            out.channels.push(vec![0.0f64; total]);
+            let mut v = Vec::new();
+            v.try_reserve_exact(total)
+                .map_err(|_| SeriesError::Overflow)?;
+            v.resize(total, 0.0f64);
+            out.channels.push(v);
         }
         for ch in &mut out.channels {
-            if ch.capacity() == 0 {
-                *ch = vec![0.0f64; total];
-            } else {
-                ch.resize(total, 0.0);
+            if ch.capacity() < total {
+                ch.clear();
+                ch.try_reserve_exact(total)
+                    .map_err(|_| SeriesError::Overflow)?;
             }
+            ch.resize(total, 0.0);
         }
 
         // Partition blocks and split output slices into disjoint per-worker mutable regions.
@@ -2526,12 +2557,21 @@ impl<'a> SspArchive<'a> {
         let selection = self.select_overlapping_blocks(t_start_ms, t_end_ms);
         let est = selection.total_samples(&self.blocks);
         let cap = self.safe_sample_cap(est);
-        if out.timestamps.capacity() < cap {
-            out.timestamps.reserve(cap);
-        }
-        for ch in &mut out.channels {
-            if ch.capacity() < cap {
-                ch.reserve(cap);
+        const EAGER_RESERVE_ELEMS: usize = 4 * 1024 * 1024;
+        if cap
+            .checked_mul(ch_count)
+            .is_some_and(|elems| elems <= EAGER_RESERVE_ELEMS)
+        {
+            if out.timestamps.capacity() < cap {
+                out.timestamps
+                    .try_reserve_exact(cap - out.timestamps.len())
+                    .map_err(|_| SeriesError::Overflow)?;
+            }
+            for ch in &mut out.channels {
+                if ch.capacity() < cap {
+                    ch.try_reserve_exact(cap - ch.len())
+                        .map_err(|_| SeriesError::Overflow)?;
+                }
             }
         }
 

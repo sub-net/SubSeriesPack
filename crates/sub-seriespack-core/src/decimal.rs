@@ -635,12 +635,18 @@ pub fn find_min_delta_f64(
             let diff = prev_int.abs_diff(v_int);
             let mut d = decimal_digits_u64(diff, MAX_DELTA_F64);
             if d < MAX_DELTA_F64 {
-                let mut p = div_pow10_u64(prev_int.unsigned_abs(), d as usize);
-                let mut c = div_pow10_u64(v_int.unsigned_abs(), d as usize);
-                while p != c && d < MAX_DELTA_F64 {
-                    p /= 10;
-                    c /= 10;
-                    d += 1;
+                let p_abs = prev_int.unsigned_abs();
+                let c_abs = v_int.unsigned_abs();
+                if p_abs < (1u64 << 54) && c_abs < (1u64 << 54) {
+                    let mut p = div_pow10_u64(p_abs, d as usize);
+                    let mut c = div_pow10_u64(c_abs, d as usize);
+                    while p != c && d < MAX_DELTA_F64 {
+                        p /= 10;
+                        c /= 10;
+                        d += 1;
+                    }
+                } else {
+                    d = 0;
                 }
             }
             d
@@ -696,12 +702,18 @@ pub fn find_min_delta_f32(
             let diff = prev_int.abs_diff(v_int);
             let mut d = decimal_digits_u64(diff, MAX_DELTA_F32);
             if d < MAX_DELTA_F32 {
-                let mut p = div_pow10_u64(prev_int.unsigned_abs(), d as usize);
-                let mut c = div_pow10_u64(v_int.unsigned_abs(), d as usize);
-                while p != c && d < MAX_DELTA_F32 {
-                    p /= 10;
-                    c /= 10;
-                    d += 1;
+                let p_abs = prev_int.unsigned_abs();
+                let c_abs = v_int.unsigned_abs();
+                if p_abs < (1u64 << 54) && c_abs < (1u64 << 54) {
+                    let mut p = div_pow10_u64(p_abs, d as usize);
+                    let mut c = div_pow10_u64(c_abs, d as usize);
+                    while p != c && d < MAX_DELTA_F32 {
+                        p /= 10;
+                        c /= 10;
+                        d += 1;
+                    }
+                } else {
+                    d = 0;
                 }
             }
             d

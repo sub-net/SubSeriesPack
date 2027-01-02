@@ -771,12 +771,22 @@ impl SspGpuDecoder {
 
         let mut max_words_bytes: u64 = 32;
         let mut max_descs_bytes: u64 = 32;
-        for prep in chunks {
+        for (prep, out_buf) in chunks.iter().zip(out_buffers.iter()) {
             if prep.value_type != ValueType::F64 {
                 return Err(GpuError::InvalidValueType {
                     expected: "F64",
                     actual: prep.value_type,
                 });
+            }
+            let needed = u64::from(prep.total_samples)
+                .checked_mul(u64::from(prep.channel_count))
+                .and_then(|n| n.checked_mul(8))
+                .ok_or(GpuError::Overflow)?;
+            if out_buf.size() < needed {
+                return Err(GpuError::BufferMap(format!(
+                    "output buffer size ({}) < required ({needed})",
+                    out_buf.size()
+                )));
             }
             max_words_bytes = max_words_bytes.max(prep.padded_words.len() as u64);
             let db = (prep.channel_descs.len() * std::mem::size_of::<BlockChannelDesc>()) as u64;
@@ -990,8 +1000,18 @@ pub fn readback_bytes(
 
 /// Unpack a column-major little-endian `f64` byte buffer into per-channel vectors.
 pub fn unpack_f64_columns(raw: &[u8], channel_count: usize, total_samples: usize) -> Vec<Vec<f64>> {
+    let stride = total_samples
+        .checked_mul(8)
+        .expect("unpack_f64_columns stride overflow");
+    let total_bytes = channel_count
+        .checked_mul(stride)
+        .expect("unpack_f64_columns byte length overflow");
+    assert!(
+        raw.len() >= total_bytes,
+        "unpack_f64_columns buffer too short: got {}, need {total_bytes}",
+        raw.len()
+    );
     let mut cols = Vec::with_capacity(channel_count);
-    let stride = total_samples * 8;
     for ch in 0..channel_count {
         let slice = &raw[ch * stride..(ch + 1) * stride];
         let mut col = Vec::with_capacity(total_samples);
@@ -1007,8 +1027,18 @@ pub fn unpack_f64_columns(raw: &[u8], channel_count: usize, total_samples: usize
 
 /// Unpack a column-major little-endian `f32` byte buffer into per-channel vectors.
 pub fn unpack_f32_columns(raw: &[u8], channel_count: usize, total_samples: usize) -> Vec<Vec<f32>> {
+    let stride = total_samples
+        .checked_mul(4)
+        .expect("unpack_f32_columns stride overflow");
+    let total_bytes = channel_count
+        .checked_mul(stride)
+        .expect("unpack_f32_columns byte length overflow");
+    assert!(
+        raw.len() >= total_bytes,
+        "unpack_f32_columns buffer too short: got {}, need {total_bytes}",
+        raw.len()
+    );
     let mut cols = Vec::with_capacity(channel_count);
-    let stride = total_samples * 4;
     for ch in 0..channel_count {
         let slice = &raw[ch * stride..(ch + 1) * stride];
         let mut col = Vec::with_capacity(total_samples);
@@ -1022,8 +1052,16 @@ pub fn unpack_f32_columns(raw: &[u8], channel_count: usize, total_samples: usize
 
 /// Unpack a little-endian `i64` timestamp byte buffer into a host vector.
 pub fn unpack_i64_slice(raw: &[u8], total_samples: usize) -> Vec<i64> {
+    let total_bytes = total_samples
+        .checked_mul(8)
+        .expect("unpack_i64_slice byte length overflow");
+    assert!(
+        raw.len() >= total_bytes,
+        "unpack_i64_slice buffer too short: got {}, need {total_bytes}",
+        raw.len()
+    );
     let mut out = Vec::with_capacity(total_samples);
-    for c in raw[..total_samples * 8].chunks_exact(8) {
+    for c in raw[..total_bytes].chunks_exact(8) {
         out.push(i64::from_le_bytes([
             c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
         ]));

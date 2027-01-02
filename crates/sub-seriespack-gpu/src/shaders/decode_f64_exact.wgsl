@@ -64,6 +64,7 @@ fn decode_f64_exact(
     var prev_delta: u32 = 0u;
     var prev_alpha_sign: i32 = 0;
     var prev_alpha_scaled = vec2<u32>(0u, 0u);
+    var alpha_valid: bool = false;
     var ex_el: u32 = 1u;
     var ex_streak: u32 = 0u;
     var gx_lead: u32 = 0u;
@@ -118,6 +119,10 @@ fn decode_f64_exact(
 
                     if (br_read_u32(&br, 1u) == 0u) {
                         // Case 10: reuse (prev_q, prev_delta, prev_alpha).
+                        if (!alpha_valid) {
+                            i = n;
+                            break;
+                        }
                     } else if (br_read_u32(&br, 1u) == 0u) {
                         prev_delta = br_read_u32(&br, 4u);
                         need_alpha = true;
@@ -163,11 +168,19 @@ fn decode_f64_exact(
                         let ap = compute_alpha_pair_common(prev_bits, prev_q, prev_delta, 15u, 0x00200000u);
                         prev_alpha_sign = ap.alpha_sign;
                         prev_alpha_scaled = ap.alpha_scaled;
+                        alpha_valid = true;
                     }
                     if (is_decimal) {
                         let beta = read_suffix_u64(&br, prev_alpha_sign, prev_delta);
                         let v_int = u64_add(prev_alpha_scaled, beta);
+                        let v_mag = select(v_int, u64_neg(v_int), (v_int.y >> 31u) != 0u);
+                        if (v_mag.y >= 0x00200000u) {
+                            i = n;
+                            break;
+                        }
                         prev_bits = decimal_to_f64_bits(v_int, prev_q);
+                    } else {
+                        alpha_valid = false;
                     }
                 }
                 let slot = my_row + (i - tile_base);

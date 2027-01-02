@@ -6,7 +6,7 @@ mod synth;
 use std::env;
 use std::fs::{self, File};
 use std::hint::black_box;
-use std::io::{self, BufReader, BufWriter, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,7 +18,7 @@ use sub_seriespack_core::{
     SspArchive, ValueType, DEFAULT_BLOCK_SAMPLES, FLAG_BOUNDED_ALERT, SSP1_MAGIC,
 };
 
-use format::{read_table, write_table, SeriesTable, TableFormat};
+use format::{read_table, write_f64_json, write_table, SeriesTable, TableFormat};
 use synth::{
     generate_high_precision_dp16_trace, generate_multiscale_var_q_trace,
     generate_noisy_decimal_dp6_trace, generate_synthetic_trace, gorilla_f64_total_bits,
@@ -88,6 +88,34 @@ fn read_input_table(path: &str, explicit_fmt: Option<TableFormat>) -> Result<Ser
     }
 }
 
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_else(|| "out".into());
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{name}.{}.tmp.{seq}", process::id()));
+    let res = (|| -> io::Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    res.map_err(|e| format!("write '{}': {e}", path.display()))
+}
+
 fn write_output_table(
     path: &str,
     timestamps_ms: &[i64],
@@ -102,10 +130,36 @@ fn write_output_table(
         write_table(&mut out, timestamps_ms, channels, fmt, with_header)?;
         out.flush().map_err(|e| e.to_string())
     } else {
-        let file = File::create(path).map_err(|e| format!("create '{path}': {e}"))?;
-        let mut out = BufWriter::new(file);
-        write_table(&mut out, timestamps_ms, channels, fmt, with_header)?;
-        out.flush().map_err(|e| e.to_string())
+        let dst = Path::new(path);
+        let parent = match dst.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let name = dst
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_else(|| "out".into());
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{name}.{}.tmp.{seq}", process::id()));
+        let write_res = (|| -> Result<(), String> {
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+                .map_err(|e| format!("create '{}': {e}", tmp_path.display()))?;
+            let mut out = BufWriter::new(file);
+            write_table(&mut out, timestamps_ms, channels, fmt, with_header)?;
+            out.flush().map_err(|e| e.to_string())?;
+            let file = out.into_inner().map_err(|e| e.to_string())?;
+            file.sync_all().map_err(|e| e.to_string())?;
+            drop(file);
+            fs::rename(&tmp_path, dst).map_err(|e| format!("rename to '{path}': {e}"))?;
+            Ok(())
+        })();
+        if write_res.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        write_res
     }
 }
 
@@ -336,7 +390,7 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
         }
     };
 
-    fs::write(&positional[1], &packed).map_err(|e| format!("write '{}': {e}", positional[1]))?;
+    write_file_atomic(Path::new(&positional[1]), &packed)?;
     Ok(())
 }
 
@@ -524,12 +578,17 @@ fn write_minmax_bins(
         }
         TableFormat::Jsonl => {
             for b in bins {
-                writeln!(
+                write!(
                     buf,
-                    "{{\"t_start_ms\":{},\"t_end_ms\":{},\"v_min\":{},\"v_max\":{},\"sample_count\":{}}}",
-                    b.t_start_ms, b.t_end_ms, b.v_min, b.v_max, b.sample_count
+                    "{{\"t_start_ms\":{},\"t_end_ms\":{},\"v_min\":",
+                    b.t_start_ms, b.t_end_ms
                 )
                 .map_err(|e| e.to_string())?;
+                write_f64_json(&mut buf, b.v_min).map_err(|e| e.to_string())?;
+                buf.extend_from_slice(b",\"v_max\":");
+                write_f64_json(&mut buf, b.v_max).map_err(|e| e.to_string())?;
+                writeln!(buf, ",\"sample_count\":{}}}", b.sample_count)
+                    .map_err(|e| e.to_string())?;
             }
         }
     }
@@ -538,7 +597,7 @@ fn write_minmax_bins(
         stdout.write_all(&buf).map_err(|e| e.to_string())?;
         stdout.flush().map_err(|e| e.to_string())
     } else {
-        fs::write(path, &buf).map_err(|e| format!("write '{path}': {e}"))
+        write_file_atomic(Path::new(path), &buf)
     }
 }
 
@@ -706,9 +765,24 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     }
 
     let path = path.ok_or("verify requires <in.ssp|in.csv|in.jsonl>")?;
-    let bytes = fs::read(&path).map_err(|e| format!("read '{path}': {e}"))?;
+    let mut magic = [0u8; 4];
+    let is_ssp = {
+        let mut f = File::open(&path).map_err(|e| format!("open '{path}': {e}"))?;
+        let mut read_total = 0usize;
+        while read_total < 4 {
+            let n = f
+                .read(&mut magic[read_total..])
+                .map_err(|e| format!("read '{path}': {e}"))?;
+            if n == 0 {
+                break;
+            }
+            read_total += n;
+        }
+        read_total == 4 && magic == SSP1_MAGIC
+    };
 
-    if bytes.len() >= 4 && bytes[0..4] == SSP1_MAGIC {
+    if is_ssp {
+        let bytes = fs::read(&path).map_err(|e| format!("read '{path}': {e}"))?;
         verify_ssp_bytes(
             &path,
             &bytes,
@@ -767,12 +841,13 @@ fn verify_ssp_bytes(
         let manifest = read_alert_manifest(bytes).map_err(|e| e.to_string())?;
         let decoded = archive.decode_all_f64().map_err(|e| e.to_string())?;
         verify_range_slice(&archive, &decoded.timestamps, &decoded.channels, parallel)?;
-        if check_alerts {
+        let alerts_status = if check_alerts {
             if let Some(rp) = raw_path {
                 let raw_tbl = read_input_table(rp, None)?;
                 let raw_slices: Vec<&[f64]> = raw_tbl.channels.iter().map(Vec::as_slice).collect();
                 verify_archive_alerts(&raw_tbl.timestamps_ms, &raw_slices, bytes, eval_step_ms)
                     .map_err(|e| e.to_string())?;
+                "true"
             } else {
                 for rule in &manifest.rules {
                     let _ = evaluate_alert_states(
@@ -783,8 +858,11 @@ fn verify_ssp_bytes(
                     )
                     .map_err(|e| e.to_string())?;
                 }
+                "skipped_no_raw"
             }
-        }
+        } else {
+            "false"
+        };
         println!(
             "verify path {path} mode ssp_bounded samples {} channels {} blocks {} rules {} bytes {} crc_ok true range_ok true alerts_ok {}",
             hdr.total_samples,
@@ -792,7 +870,7 @@ fn verify_ssp_bytes(
             hdr.block_count,
             manifest.rules.len(),
             bytes.len(),
-            check_alerts,
+            alerts_status,
         );
         return Ok(());
     }

@@ -1008,6 +1008,11 @@ fn eval_ticks_with_phase(
     if eval_step_ms <= 0 {
         return Err(SeriesError::CorruptedStream("eval_step_ms must be > 0"));
     }
+    if timestamps.windows(2).any(|w| w[1] < w[0]) {
+        return Err(SeriesError::CorruptedStream(
+            "timestamps must be non-decreasing for alert evaluation",
+        ));
+    }
     if rule.window_ms < 0 || rule.hold_ms < 0 || !rule.threshold.is_finite() {
         return Err(SeriesError::CorruptedStream("invalid alert rule"));
     }
@@ -1793,6 +1798,11 @@ pub fn pack_f64_bounded(
     }
 
     let n = timestamps.len();
+    if timestamps.windows(2).any(|w| w[1] < w[0]) {
+        return Err(SeriesError::CorruptedStream(
+            "timestamps must be non-decreasing for bounded packing",
+        ));
+    }
     for ch in channels {
         if ch.len() != n {
             return Err(SeriesError::LengthMismatch);
@@ -2082,6 +2092,11 @@ pub fn verify_archive_alerts(
 ) -> Result<(), SeriesError> {
     if eval_step_ms <= 0 {
         return Err(SeriesError::CorruptedStream("eval_step_ms must be > 0"));
+    }
+    if raw_timestamps.windows(2).any(|w| w[1] < w[0]) {
+        return Err(SeriesError::CorruptedStream(
+            "raw timestamps must be non-decreasing for alert verification",
+        ));
     }
     let archive = SspArchive::open(ssp_bytes)?;
     let manifest = archive

@@ -221,6 +221,10 @@ fn decode_timestamps_dod(
                     dod = i32_to_u64(p);
                 } else {
                     let code = br_read_u32(&br, 6u);
+                    if (code == 0u || code > 52u) {
+                        i = n;
+                        break;
+                    }
                     let bit_len = code + 12u;
                     let zz = br_read_u64(&br, bit_len);
                     dod = zigzag_decode_u64(zz);

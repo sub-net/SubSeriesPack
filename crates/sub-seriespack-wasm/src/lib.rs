@@ -8,7 +8,7 @@
 use js_sys::{Array, Float64Array, Object, Reflect};
 use sub_seriespack_core::{
     flatten_minmax_bins, pack_f64, read_alert_manifest, SeriesError, SspArchive, ValueType,
-    CHANNEL_MODE_ALERT, CHANNEL_MODE_UNIFORM, DEFAULT_BLOCK_SAMPLES,
+    CHANNEL_MODE_ALERT, CHANNEL_MODE_UNIFORM, DEFAULT_BLOCK_SAMPLES, MAX_CHANNELS,
 };
 use wasm_bindgen::prelude::*;
 
@@ -88,6 +88,9 @@ pub fn encode_multichannel_f64_inner(
     if channel_count == 0 {
         return Err("channel_count must be >= 1".into());
     }
+    if channel_count > MAX_CHANNELS {
+        return Err(format!("channel_count exceeds MAX_CHANNELS ({MAX_CHANNELS})"));
+    }
     let n = timestamps.len();
     let ch_count = channel_count as usize;
     let expected = n
@@ -133,7 +136,11 @@ pub fn decode_range_f64_inner(
             let decoded = archive
                 .decode_range_f64(t0, t1)
                 .map_err(|e| e.to_string())?;
-            let timestamps = decoded.timestamps.into_iter().map(|t| t as f64).collect();
+            let timestamps = decoded
+                .timestamps
+                .into_iter()
+                .map(i64_to_js_safe_f64)
+                .collect::<Result<Vec<f64>, _>>()?;
             Ok(DecodedRangeHost {
                 timestamps,
                 channels: decoded.channels,
@@ -143,7 +150,11 @@ pub fn decode_range_f64_inner(
             let decoded = archive
                 .decode_range_f32(t0, t1)
                 .map_err(|e| e.to_string())?;
-            let timestamps = decoded.timestamps.into_iter().map(|t| t as f64).collect();
+            let timestamps = decoded
+                .timestamps
+                .into_iter()
+                .map(i64_to_js_safe_f64)
+                .collect::<Result<Vec<f64>, _>>()?;
             let channels = decoded
                 .channels
                 .into_iter()
@@ -170,7 +181,10 @@ pub fn decode_range_channel_f64_inner(
     let (ts, vals) = archive
         .decode_range_channel_f64(t0, t1, channel as usize)
         .map_err(|e| e.to_string())?;
-    let ts_f64 = ts.into_iter().map(|t| t as f64).collect();
+    let ts_f64 = ts
+        .into_iter()
+        .map(i64_to_js_safe_f64)
+        .collect::<Result<Vec<f64>, _>>()?;
     Ok((ts_f64, vals))
 }
 

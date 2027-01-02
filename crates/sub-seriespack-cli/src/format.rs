@@ -128,7 +128,7 @@ fn write_f64_csv<W: Write>(writer: &mut W, v: f64) -> std::io::Result<()> {
     }
 }
 
-fn write_f64_json<W: Write>(writer: &mut W, v: f64) -> std::io::Result<()> {
+pub(crate) fn write_f64_json<W: Write>(writer: &mut W, v: f64) -> std::io::Result<()> {
     if v.is_nan() {
         writer.write_all(b"\"NaN\"")
     } else if v.is_infinite() {
@@ -356,21 +356,22 @@ fn parse_json_string(b: &[u8], i: usize) -> Result<(String, usize), String> {
     if i >= b.len() || b[i] != b'"' {
         return Err("expected '\"'".into());
     }
-    let mut out = String::new();
+    let mut out = Vec::new();
     let mut idx = i + 1;
     while idx < b.len() {
         let ch = b[idx];
         if ch == b'"' {
-            return Ok((out, idx + 1));
+            let s = String::from_utf8(out).map_err(|e| format!("invalid UTF-8 in JSON string: {e}"))?;
+            return Ok((s, idx + 1));
         }
         if ch == b'\\' {
             idx += 1;
             if idx >= b.len() {
                 return Err("unterminated escape sequence".into());
             }
-            out.push(b[idx] as char);
+            out.push(b[idx]);
         } else {
-            out.push(ch as char);
+            out.push(ch);
         }
         idx += 1;
     }

@@ -12,6 +12,7 @@ use sub_seriespack_core::{
     pack_f64, pack_f64_bounded, read_alert_manifest, verify_archive_alerts, AggKind, AlertRule,
     ChannelBound, CmpOp, FixedBufDecodeStateF64, FixedBufStreamStateF64, SeriesError, SspArchive,
     CHANNEL_MODE_ALERT, CHANNEL_MODE_LOSSLESS, CHANNEL_MODE_UNIFORM, DEFAULT_BLOCK_SAMPLES,
+    MAX_ALERT_RULES, MAX_CHANNELS,
 };
 
 pub const SUB_SERIESPACK_OK: i32 = 0;
@@ -495,6 +496,12 @@ pub unsafe extern "C" fn sub_seriespack_pack_f64(
         if channel_count == 0 {
             return set_static_error(SUB_SERIESPACK_ERR_ARG, b"channel_count must be >= 1\0");
         }
+        if channel_count > MAX_CHANNELS {
+            return set_static_error(
+                SUB_SERIESPACK_ERR_ARG,
+                b"channel_count exceeds MAX_CHANNELS\0",
+            );
+        }
         let ch_count = channel_count as usize;
         let total_vals = match sample_count.checked_mul(ch_count) {
             Some(n) => n,
@@ -824,6 +831,18 @@ pub unsafe extern "C" fn sub_seriespack_pack_f64_bounded(
         if channel_count == 0 {
             return set_static_error(SUB_SERIESPACK_ERR_ARG, b"channel_count must be >= 1\0");
         }
+        if channel_count > MAX_CHANNELS {
+            return set_static_error(
+                SUB_SERIESPACK_ERR_ARG,
+                b"channel_count exceeds MAX_CHANNELS\0",
+            );
+        }
+        if rule_count > MAX_ALERT_RULES {
+            return set_static_error(
+                SUB_SERIESPACK_ERR_ARG,
+                b"rule_count exceeds MAX_ALERT_RULES\0",
+            );
+        }
         let ch_count = channel_count as usize;
         let total_vals = match sample_count.checked_mul(ch_count) {
             Some(n) => n,
@@ -1021,6 +1040,12 @@ pub unsafe extern "C" fn sub_seriespack_verify_alerts(
         clear_error();
         if channel_count == 0 {
             return set_static_error(SUB_SERIESPACK_ERR_ARG, b"channel_count must be >= 1\0");
+        }
+        if channel_count > MAX_CHANNELS {
+            return set_static_error(
+                SUB_SERIESPACK_ERR_ARG,
+                b"channel_count exceeds MAX_CHANNELS\0",
+            );
         }
         let ch_count = channel_count as usize;
         let total_vals = match sample_count.checked_mul(ch_count) {

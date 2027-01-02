@@ -470,6 +470,9 @@ fn exact_scale_pow10_f64(sign: u32, mag: vec2<u32>, e2_offset: i32, exp10: i32) 
         return vec2<u32>(0u, sign << 31u);
     }
     let m_msb = 63u - u64_clz(mag);
+    if (m_msb >= 53u) {
+        return vec2<u32>(0u, sign << 31u);
+    }
     var sig: vec2<u32>;
     var exp_unbiased: i32;
 
@@ -732,7 +735,7 @@ fn compute_alpha_pair_common(prev_bits: vec2<u32>, q: i32, delta: u32, max_delta
 }
 
 fn read_suffix_u64(c: ptr<function, BitCursor>, alpha_sign: i32, delta: u32) -> vec2<u32> {
-    if (delta == 0u) {
+    if (delta == 0u || delta > 15u) {
         return vec2<u32>(0u, 0u);
     }
     let width = L_BAR[delta];
@@ -744,6 +747,10 @@ fn read_suffix_u64(c: ptr<function, BitCursor>, alpha_sign: i32, delta: u32) -> 
     } else {
         is_neg = alpha_sign < 0;
         mag = br_read_u64(c, width);
+    }
+    let limit = vec2<u32>(POW10_LO[delta], POW10_HI[delta]);
+    if (u64_ge(mag, limit)) {
+        return vec2<u32>(0u, 0u);
     }
     return select(mag, u64_neg(mag), is_neg);
 }
