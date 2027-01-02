@@ -16,8 +16,8 @@ extern "C" {
 
 #define SUB_SERIESPACK_VERSION_MAJOR 0
 #define SUB_SERIESPACK_VERSION_MINOR 6
-#define SUB_SERIESPACK_VERSION_PATCH 0
-#define SUB_SERIESPACK_VERSION_STRING "0.6.0"
+#define SUB_SERIESPACK_VERSION_PATCH 1
+#define SUB_SERIESPACK_VERSION_STRING "0.6.1"
 
 /* Status codes returned by fallible API functions. */
 #define SUB_SERIESPACK_OK          0
